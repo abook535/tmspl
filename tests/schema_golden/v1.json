@@ -1,0 +1,1429 @@
+{
+  "json_schema": {
+    "$defs": {
+      "AdhocPlans": {
+        "additionalProperties": false,
+        "description": "Constraints on patterns the LLM builds on the fly via submit_plan.",
+        "properties": {
+          "allowed_tools": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Allowed Tools"
+          },
+          "enabled": {
+            "default": true,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "max_calls_per_step": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Calls Per Step"
+          },
+          "max_steps": {
+            "default": 12,
+            "minimum": 1,
+            "title": "Max Steps",
+            "type": "integer"
+          }
+        },
+        "title": "AdhocPlans",
+        "type": "object"
+      },
+      "Approval": {
+        "additionalProperties": false,
+        "description": "An approval, defined once under the policy's `approvals` and named\nwhere it applies in a pattern: on one step (`approval: <name>`) or on a\nblock of steps (`- approved_by: <name>` with its own `steps`).\n\nThe steps it covers are BUNDLED. Before any tool in them may run, the\nmodel declares the exact calls it means to make there, with their\narguments (declare_actions). TMSPL freezes that list and hands the host\nan approval request showing it. The host gets the decision and gives it\nback (gate.report_approval). Once approved, the model may only TRIGGER\nthe declared calls: the frozen arguments are used, whatever it passes,\nand a call it did not declare is refused. Steps outside are ordinary.\n\nTMSPL does not ask anybody anything, and keeps no clock: reaching the\napprover, and letting an unanswered request lapse (`expires`), are the\nhost's business.",
+        "properties": {
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "expires": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Expires"
+          },
+          "max_actions": {
+            "default": 8,
+            "minimum": 1,
+            "title": "Max Actions",
+            "type": "integer"
+          }
+        },
+        "title": "Approval",
+        "type": "object"
+      },
+      "BootstrapDef": {
+        "additionalProperties": false,
+        "description": "Calls that set a session up before any work: run once per session,\nright after open_session, and before any superflow or flow may start.\nThe gate opens the bootstrap itself (open_session returns its\nexecution_id) and closes it when the first flow starts \u2014 there is no\nPLAN (execute_pattern) and no REFLECT (recount). Its tools are callable\nONLY there; its results are session evidence for everything after\n(`scope: session` in requires / inject_args / min_from).",
+        "properties": {
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/$defs/StepDef"
+            },
+            "minItems": 1,
+            "title": "Steps",
+            "type": "array"
+          }
+        },
+        "required": [
+          "steps"
+        ],
+        "title": "BootstrapDef",
+        "type": "object"
+      },
+      "CheckSend": {
+        "additionalProperties": false,
+        "description": "What is put in the body of an HTTP check. Always what the MODEL may\nsee: the policy's redactions apply, so a checker is never sent a value\nthe policy hides.",
+        "properties": {
+          "args": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "boolean"
+              }
+            ],
+            "default": false,
+            "title": "Args"
+          },
+          "result": {
+            "default": true,
+            "title": "Result",
+            "type": "boolean"
+          },
+          "session_goal": {
+            "default": false,
+            "title": "Session Goal",
+            "type": "boolean"
+          },
+          "tool": {
+            "default": true,
+            "title": "Tool",
+            "type": "boolean"
+          }
+        },
+        "title": "CheckSend",
+        "type": "object"
+      },
+      "CheckUse": {
+        "additionalProperties": false,
+        "description": "A tool rule's `http_check`: which defined check every successful call\nof the tool owes, and what its verdict gates.\n\n  http_check: scale-validator              just the name, or\n  http_check: {check: scale-validator, gates: [ops__update_incident]}\n\nEvery tool in `gates` requires the verdict: it is refused while one is\nawaited, and when one did not pass. Each call of the checked tool needs\nits OWN passing verdict; a pass on one does not cover another.",
+        "properties": {
+          "check": {
+            "title": "Check",
+            "type": "string"
+          },
+          "gates": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Gates",
+            "type": "array"
+          },
+          "scope": {
+            "default": "execution",
+            "enum": [
+              "execution",
+              "ancestors",
+              "subtree",
+              "stage",
+              "cycle",
+              "session"
+            ],
+            "title": "Scope",
+            "type": "string"
+          }
+        },
+        "required": [
+          "check"
+        ],
+        "title": "CheckUse",
+        "type": "object"
+      },
+      "Classification": {
+        "additionalProperties": false,
+        "description": "How each upstream tool is fronted (see PLAN.md \u00a73.2).",
+        "properties": {
+          "blocked": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Blocked",
+            "type": "array"
+          },
+          "default": {
+            "default": "gated",
+            "enum": [
+              "gated",
+              "logged",
+              "open"
+            ],
+            "title": "Default",
+            "type": "string"
+          },
+          "hide_blocked": {
+            "default": false,
+            "title": "Hide Blocked",
+            "type": "boolean"
+          },
+          "logged": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Logged",
+            "type": "array"
+          },
+          "open": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Open",
+            "type": "array"
+          }
+        },
+        "title": "Classification",
+        "type": "object"
+      },
+      "CountFrom": {
+        "additionalProperties": false,
+        "description": "Read a stage's iteration target from recorded evidence instead of\nfixing it in the policy \u2014 e.g. \"as many work iterations as the plan\nlisted items\". The value at `path` in a result of `tools` is measured as\na list `length` or taken as an integer `value`, then clamped to the\nstage's [iterations.min, iterations.max]. No evidence => iterations.min.",
+        "properties": {
+          "measure": {
+            "default": "length",
+            "enum": [
+              "length",
+              "value"
+            ],
+            "title": "Measure",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "scope": {
+            "default": "cycle",
+            "enum": [
+              "stage",
+              "cycle",
+              "session"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "select": {
+            "default": "latest",
+            "enum": [
+              "latest",
+              "earliest"
+            ],
+            "title": "Select",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "tools": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tools",
+            "type": "array"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "CountFrom",
+        "type": "object"
+      },
+      "Expect": {
+        "additionalProperties": false,
+        "description": "What an HTTP check's reply must hold to count as a pass. Read like a\nrequires clause: the path must exist, or equal a value, or contain one.",
+        "properties": {
+          "contains": {
+            "default": null,
+            "title": "Contains"
+          },
+          "equals": {
+            "default": null,
+            "title": "Equals"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "Expect",
+        "type": "object"
+      },
+      "FinalizeDef": {
+        "additionalProperties": false,
+        "description": "Calls that finish a session's work: the closing bracket to `bootstrap`.\nThe agent opens it with finalize_session once its last flow is recounted;\nfrom then on no flow may start, and close_session is refused until its\nsteps are met \u2014 close_session then completes it. Like the bootstrap it has\nno PLAN and no REFLECT, its tools are callable ONLY there, and it reads\neverything the session did as session evidence. close_session(force=true)\nstill closes a session without it, recorded as never finalized.",
+        "properties": {
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/$defs/StepDef"
+            },
+            "minItems": 1,
+            "title": "Steps",
+            "type": "array"
+          }
+        },
+        "required": [
+          "steps"
+        ],
+        "title": "FinalizeDef",
+        "type": "object"
+      },
+      "HttpCall": {
+        "additionalProperties": false,
+        "description": "An outbound HTTP request fired as a linkage's subsequent call.\n\nThe transformed values (see Linkage.map) become the JSON body (send: json,\ndefault) or the query string (send: query). `url` may contain {placeholder}\nfields, filled from the same transformed values before the request.",
+        "properties": {
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Headers",
+            "type": "object"
+          },
+          "method": {
+            "default": "POST",
+            "enum": [
+              "GET",
+              "POST",
+              "PUT",
+              "PATCH",
+              "DELETE"
+            ],
+            "title": "Method",
+            "type": "string"
+          },
+          "send": {
+            "default": "json",
+            "enum": [
+              "json",
+              "query"
+            ],
+            "title": "Send",
+            "type": "string"
+          },
+          "timeout": {
+            "default": 10.0,
+            "exclusiveMinimum": 0,
+            "title": "Timeout",
+            "type": "number"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url"
+        ],
+        "title": "HttpCall",
+        "type": "object"
+      },
+      "HttpCheck": {
+        "additionalProperties": false,
+        "description": "An outside HTTP check of a tool's result, defined once under the\npolicy's `http_checks` and referred to by name from a tool rule or a\npattern step (`http_check: <name>`).\n\nTMSPL does not make the request. When a checked call SUCCEEDS, TMSPL\nbuilds the request, records that a verdict is awaited, and hands the\nrequest to the host (on the finished call's `.due`). The host makes it\nand gives the reply back (gate.report_check); TMSPL judges the reply\nagainst `expect` and records the verdict as evidence named\n\"validate:<tool>\". The checked call itself has already run: a check\ngates what follows it.",
+        "properties": {
+          "expect": {
+            "$ref": "#/$defs/Expect"
+          },
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Headers",
+            "type": "object"
+          },
+          "method": {
+            "default": "POST",
+            "enum": [
+              "POST",
+              "PUT",
+              "PATCH"
+            ],
+            "title": "Method",
+            "type": "string"
+          },
+          "send": {
+            "$ref": "#/$defs/CheckSend"
+          },
+          "timeout": {
+            "default": 10.0,
+            "exclusiveMinimum": 0,
+            "title": "Timeout",
+            "type": "number"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "expect"
+        ],
+        "title": "HttpCheck",
+        "type": "object"
+      },
+      "InjectArg": {
+        "additionalProperties": false,
+        "description": "How to resolve one hidden argument from the session's VAULT \u2014 the\nremembered (server-side) results of earlier calls.\n\nThe argument never appears in the tool's advertised schema; the LLM calls\nthe tool without it and the gate injects the real value before forwarding\nupstream. Combined with redact_result on the producing tool, the LLM\nnever possesses the value at all, so it cannot fake the call with data\nobtained elsewhere.",
+        "properties": {
+          "match_arg": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Match Arg"
+          },
+          "match_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Match Path"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Note"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "required": {
+            "default": true,
+            "title": "Required",
+            "type": "boolean"
+          },
+          "scope": {
+            "default": "session",
+            "enum": [
+              "execution",
+              "ancestors",
+              "subtree",
+              "stage",
+              "cycle",
+              "session"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "select": {
+            "default": "latest",
+            "enum": [
+              "latest",
+              "earliest"
+            ],
+            "title": "Select",
+            "type": "string"
+          },
+          "tools": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Tools",
+            "type": "array"
+          }
+        },
+        "required": [
+          "tools",
+          "path"
+        ],
+        "title": "InjectArg",
+        "type": "object"
+      },
+      "Linkage": {
+        "additionalProperties": false,
+        "description": "Fire a SUBSEQUENT call whenever a stratigate control-plane tool runs.\n\nWhen the LLM calls the control tool named `trigger` (one of\nLINKABLE_CONTROL_TOOLS), stratigate also makes `call` \u2014 an MCP tool on a\nconfigured upstream, or an HTTP request. `map` is the KEY TRANSFORM: each\nentry is `linked_arg: <source>`, where <source> is one of\n\n    args.<dot.path>     a value from the arguments the LLM sent to `on`\n    result.<dot.path>   a value from the dict the control call returned\n    const:<text>        a literal (JSON-parsed when possible, else string)\n    args  /  result     the whole args / result dict\n\nso the keys the control call used are SWAPPED for the keys the linked call\nexpects (e.g. result.gate_session_id -> external_id). This is the declarative\ngeneralization of samplemcp's hard-coded \"mirror every super-session\ntransition to gnopticon\": open_super_session ->\nopen_super_session_remote(external_id=super_id, goal=goal, ...),\nstart_sub_sequence -> register_sub_sequence(super_external_id=super_id,\nflow_name=flow, ...), close_super -> close_super_session_remote(...). Each\nof those is one Linkage here: `trigger` is the transition, `call` is the\nmirror target, `map` is the super_id->external_id / flow->flow_name\nremapping.\n\nThe key is `trigger`, not `on`: PyYAML reads a bare `on:` key as the\nboolean true (YAML 1.1).\n\n`when`     ok (default) fires only when the control call SUCCEEDED; always\n           fires even when it raised (the linked call then gets result=null\n           and only the args namespace to map from).\n`on_error` warn (default) is best-effort \u2014 a failed linked call is logged\n           and ledgered, but the control call still returns; fail surfaces\n           the error to the caller. NOTE: the control transition has\n           already been recorded and is NOT rolled back when a linkage\n           fails \u2014 `fail` reports, it does not undo.",
+        "properties": {
+          "call": {
+            "$ref": "#/$defs/LinkedCall"
+          },
+          "map": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Map",
+            "type": "object"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Note"
+          },
+          "on_error": {
+            "default": "warn",
+            "enum": [
+              "warn",
+              "fail"
+            ],
+            "title": "On Error",
+            "type": "string"
+          },
+          "trigger": {
+            "title": "Trigger",
+            "type": "string"
+          },
+          "when": {
+            "default": "ok",
+            "enum": [
+              "ok",
+              "always"
+            ],
+            "title": "When",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "trigger",
+          "call"
+        ],
+        "title": "Linkage",
+        "type": "object"
+      },
+      "LinkedCall": {
+        "additionalProperties": false,
+        "description": "The subsequent call a linkage makes \u2014 EXACTLY ONE of `mcp` or `http`.\n\nmcp:  a canonical \"{prefix}__{tool}\" name on a configured upstream MCP\n      server. Called DIRECTLY (not through the gate \u2014 it is stratigate's\n      own side-effect, not the LLM's tool call).\nhttp: an outbound HTTP request (see HttpCall).",
+        "properties": {
+          "http": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/HttpCall"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "mcp": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Mcp"
+          }
+        },
+        "title": "LinkedCall",
+        "type": "object"
+      },
+      "LoopDef": {
+        "additionalProperties": false,
+        "description": "A nested PLAN -> ACT -> RECOUNT loop declared on a pattern step\n(dev-note 0006). While the parent execution sits on the step, each\niteration is a CHILD execution of one of `patterns`, started with\nexecute_pattern and ended with recount \u2014 the same verbs as the top-level\nloop. The step's min_calls / max_calls count child iterations.\n\n`count` decides which iterations count toward those bounds: `satisfied`\n(default) only those whose pattern was satisfied at recount, `any` every\nrecounted iteration.",
+        "properties": {
+          "count": {
+            "default": "satisfied",
+            "enum": [
+              "satisfied",
+              "any"
+            ],
+            "title": "Count",
+            "type": "string"
+          },
+          "patterns": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Patterns",
+            "type": "array"
+          }
+        },
+        "required": [
+          "patterns"
+        ],
+        "title": "LoopDef",
+        "type": "object"
+      },
+      "LoopGuard": {
+        "additionalProperties": false,
+        "description": "Anti-doom-loop limits, enforced on every execution.",
+        "properties": {
+          "max_calls_per_execution": {
+            "default": 30,
+            "minimum": 1,
+            "title": "Max Calls Per Execution",
+            "type": "integer"
+          },
+          "max_repeat_identical": {
+            "default": 1,
+            "minimum": 1,
+            "title": "Max Repeat Identical",
+            "type": "integer"
+          }
+        },
+        "title": "LoopGuard",
+        "type": "object"
+      },
+      "OutboundConfig": {
+        "additionalProperties": false,
+        "description": "The gate's outbound-call surface (C1): which endpoints stratigate may\never call out to. Empty allowlist = NO outbound calls (fail closed).",
+        "properties": {
+          "allowlist": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Allowlist",
+            "type": "array"
+          }
+        },
+        "title": "OutboundConfig",
+        "type": "object"
+      },
+      "PatternDef": {
+        "additionalProperties": false,
+        "description": "A named, ordered tool-call pattern the LLM may execute.",
+        "properties": {
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "steps": {
+            "items": {
+              "$ref": "#/$defs/StepDef"
+            },
+            "minItems": 1,
+            "title": "Steps",
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "steps"
+        ],
+        "title": "PatternDef",
+        "type": "object"
+      },
+      "RedactRule": {
+        "additionalProperties": false,
+        "description": "One redaction of a tool result. With no `alias` the value at `path` is\nSTRIPPED from everything the LLM sees. With `alias` set, the value is\ninstead REPLACED by a stable stand-in token (e.g. \"approval-3f9a2b1c\"):\nthe LLM gets a handle it can pass to later calls, stratigate maps the token\nback to the real value before forwarding upstream, and the real value never\nappears in any LLM-facing view. The token is per-session and deterministic\n(same real value -> same token).",
+        "properties": {
+          "alias": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Alias"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "RedactRule",
+        "type": "object"
+      },
+      "RequireClause": {
+        "additionalProperties": false,
+        "description": "A prerequisite evaluated against the recorded calls of one execution.\n\nThree shapes, by which fields are set:\n\n  tools only (+ min_count)   \u2014 at least min_count prior successful calls\n                               of one of `tools` this execution.\n  + return                   \u2014 some prior successful result of `tools`\n                               has the dot-path `return.path` equal to\n                               `return.equals`, containing\n                               `return.contains`, or merely present.\n                               \"Prove it before you touch it.\"\n  + arg_to_match_return      \u2014 the argument of that name, in the call\n                               being gated, must equal a value an earlier\n                               call of `tools` RETURNED at `return.path`.\n                               The model may only act on entities it has\n                               actually inspected, not ones it invented.\n                               Such a clause carries no other condition:\n                               no `equals`, `contains` or `min_count`\n                               above one.\n\n`return` describes the EARLIER call's result; `arg_to_match_return` names\nan argument of the call being gated NOW.\n\n`scope` controls which calls are searched: \"execution\" (default) checks\nonly the current execution; \"session\" checks every execution of the\nsession \u2014 e.g. require an approval granted in an earlier execution before\na fix in a later one. Nested loops add \"ancestors\" / \"subtree\", superflows\nadd \"stage\" / \"cycle\" (see EvidenceScope).\n\nSHORTHAND (D3). Two shapes have terser spellings; the verbose form always\nstill works and means exactly the same thing:\n\n  - ops__get_status                just the tool name \u2014 \"it must have been\n                                   called successfully\"\n  - tool: ops__get_status          singular, for the usual one-tool clause\n    return:\n      path: health\n      equals: degraded",
+        "properties": {
+          "arg_to_match_return": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Arg To Match Return"
+          },
+          "min_count": {
+            "default": 1,
+            "minimum": 1,
+            "title": "Min Count",
+            "type": "integer"
+          },
+          "note": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Note"
+          },
+          "return": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/ReturnCondition"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "scope": {
+            "default": "execution",
+            "enum": [
+              "execution",
+              "ancestors",
+              "subtree",
+              "stage",
+              "cycle",
+              "session"
+            ],
+            "title": "Scope",
+            "type": "string"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "tools": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tools",
+            "type": "array"
+          }
+        },
+        "title": "RequireClause",
+        "type": "object"
+      },
+      "ReturnCondition": {
+        "additionalProperties": false,
+        "description": "What an earlier call must have RETURNED: the `return:` block of a\nrequires clause. `path` is a dot-path into the result (a \"*\" segment fans\nout over list items / dict values). With `equals` or `contains` the value\nthere must equal or contain the given one; with neither, the path need\nonly be present.",
+        "properties": {
+          "contains": {
+            "default": null,
+            "title": "Contains"
+          },
+          "equals": {
+            "default": null,
+            "title": "Equals"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path"
+        ],
+        "title": "ReturnCondition",
+        "type": "object"
+      },
+      "SessionsConfig": {
+        "additionalProperties": false,
+        "description": "How sessions bind to superflows. By default a superflow is opt-in: the\nagent names one at open_session or runs a free session. `default_superflow`\nbinds every session that names none; `require_superflow` refuses a session\nthat ends up with none (it is redundant once a default is set).",
+        "properties": {
+          "default_superflow": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Default Superflow"
+          },
+          "require_superflow": {
+            "default": false,
+            "title": "Require Superflow",
+            "type": "boolean"
+          }
+        },
+        "title": "SessionsConfig",
+        "type": "object"
+      },
+      "StageAdhoc": {
+        "additionalProperties": false,
+        "description": "Whether a superflow stage also runs ad-hoc plans (submit_plan), and on\nwhat terms. Off by default: a stage runs only its named patterns. The\npolicy-wide `adhoc_plans` still applies \u2014 `enabled: false` there wins, and\n`allowed_tools` / `max_steps` here can only narrow it, never widen it.\n`guidance` is prose for the agent, shown wherever the stage is offered.",
+        "properties": {
+          "allow": {
+            "default": false,
+            "title": "Allow",
+            "type": "boolean"
+          },
+          "allowed_tools": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Allowed Tools"
+          },
+          "guidance": {
+            "default": "",
+            "title": "Guidance",
+            "type": "string"
+          },
+          "max_steps": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Steps"
+          }
+        },
+        "title": "StageAdhoc",
+        "type": "object"
+      },
+      "StageDef": {
+        "additionalProperties": false,
+        "description": "One stage of a superflow: a set of patterns the agent may run, each\nrun being one PLAN -> ACT -> RECOUNT iteration \u2014 plus ad-hoc plans when\n`adhoc.allow` is set. The stage is COMPLETE once enough iterations count\n(iterations.min, or min_from) AND every complete_when clause holds; only\nthen may the flow move to a stage in `next`. An empty `next` makes the\nstage terminal (close the session). (A superflow marked\n`strict: false` reports completion and does not hold the move back.)\n\n`complete_when` is the stage's CONDITION: each clause names the calls to\nlook for and what their results must show, exactly as a `requires`\nclause does, and ALL of them must hold. They are read over the calls of\nthis stage visit (or, with `scope: cycle` / `session`, wider).",
+        "properties": {
+          "adhoc": {
+            "$ref": "#/$defs/StageAdhoc"
+          },
+          "complete_when": {
+            "items": {
+              "$ref": "#/$defs/RequireClause"
+            },
+            "title": "Complete When",
+            "type": "array"
+          },
+          "count": {
+            "default": "satisfied",
+            "enum": [
+              "satisfied",
+              "any"
+            ],
+            "title": "Count",
+            "type": "string"
+          },
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "iterations": {
+            "$ref": "#/$defs/StageIterations"
+          },
+          "min_from": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CountFrom"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "next": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Next",
+            "type": "array"
+          },
+          "patterns": {
+            "items": {
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Patterns",
+            "type": "array"
+          },
+          "rollup": {
+            "default": false,
+            "title": "Rollup",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "patterns"
+        ],
+        "title": "StageDef",
+        "type": "object"
+      },
+      "StageIterations": {
+        "additionalProperties": false,
+        "description": "How many counted iterations a superflow stage needs (`min`) and allows\n(`max`, None = unbounded) before the flow moves on.",
+        "properties": {
+          "max": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max"
+          },
+          "min": {
+            "default": 1,
+            "minimum": 0,
+            "title": "Min",
+            "type": "integer"
+          }
+        },
+        "title": "StageIterations",
+        "type": "object"
+      },
+      "StepDef": {
+        "additionalProperties": false,
+        "description": "One step of a pattern: a set of tools callable in any order \u2014 or, with\n`loop`, a nested loop of child pattern iterations (see LoopDef).\n\nTools may be listed explicitly in `tools` and/or by reference to a\npolicy-level tag in `tags` (each tag names a reusable set of tool\npatterns; see Policy.tags). At load time the referenced tags are expanded\nINTO `tools`, so everything downstream sees a single resolved tool list.",
+        "properties": {
+          "approval": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Approval"
+          },
+          "http_check": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Http Check"
+          },
+          "loop": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/LoopDef"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "max_calls": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Calls"
+          },
+          "min_calls": {
+            "default": 1,
+            "minimum": 0,
+            "title": "Min Calls",
+            "type": "integer"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Name"
+          },
+          "requires": {
+            "items": {
+              "$ref": "#/$defs/RequireClause"
+            },
+            "title": "Requires",
+            "type": "array"
+          },
+          "tags": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tags",
+            "type": "array"
+          },
+          "tools": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Tools",
+            "type": "array"
+          }
+        },
+        "title": "StepDef",
+        "type": "object"
+      },
+      "SuperflowDef": {
+        "additionalProperties": false,
+        "description": "A session-level graph of stages linking patterns, A -> B -> C -> A\n(dev-note 0006). A session opened with `superflow=<name>` may only run\npatterns the graph allows at its current position; returning to `start`\nbegins a new cycle.",
+        "properties": {
+          "description": {
+            "default": "",
+            "title": "Description",
+            "type": "string"
+          },
+          "max_cycles": {
+            "anyOf": [
+              {
+                "minimum": 1,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Cycles"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "stages": {
+            "items": {
+              "$ref": "#/$defs/StageDef"
+            },
+            "minItems": 1,
+            "title": "Stages",
+            "type": "array"
+          },
+          "start": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Start"
+          },
+          "strict": {
+            "default": true,
+            "title": "Strict",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "stages"
+        ],
+        "title": "SuperflowDef",
+        "type": "object"
+      },
+      "ToolInstructions": {
+        "additionalProperties": false,
+        "description": "Policy-authored text wrapped around one tool's advertised description\n(top-level `instructions:`, keyed like `rules`): `pre` is prepended, `post`\nappended. Applies on the advertised path and to describe_tool on the lazy\npath, whatever the tool's classification.",
+        "properties": {
+          "post": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Post"
+          },
+          "pre": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Pre"
+          }
+        },
+        "title": "ToolInstructions",
+        "type": "object"
+      },
+      "ToolRule": {
+        "additionalProperties": false,
+        "description": "Global per-tool constraints, enforced in every pattern and ad-hoc plan.",
+        "properties": {
+          "hide_params": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Hide Params",
+            "type": "array"
+          },
+          "http_check": {
+            "anyOf": [
+              {
+                "$ref": "#/$defs/CheckUse"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "inject_args": {
+            "additionalProperties": {
+              "$ref": "#/$defs/InjectArg"
+            },
+            "title": "Inject Args",
+            "type": "object"
+          },
+          "max_calls_per_execution": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Calls Per Execution"
+          },
+          "max_calls_per_session": {
+            "anyOf": [
+              {
+                "minimum": 0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Max Calls Per Session"
+          },
+          "mutating": {
+            "default": false,
+            "title": "Mutating",
+            "type": "boolean"
+          },
+          "redact_result": {
+            "items": {
+              "$ref": "#/$defs/RedactRule"
+            },
+            "title": "Redact Result",
+            "type": "array"
+          },
+          "repeatable": {
+            "default": false,
+            "title": "Repeatable",
+            "type": "boolean"
+          },
+          "requires": {
+            "items": {
+              "$ref": "#/$defs/RequireClause"
+            },
+            "title": "Requires",
+            "type": "array"
+          }
+        },
+        "title": "ToolRule",
+        "type": "object"
+      },
+      "WaitConfig": {
+        "additionalProperties": false,
+        "description": "The native `wait` tool: block server-side for up to `max_seconds` so the\nLLM can PARK briefly on an out-of-band approval instead of busy-polling or\nending its turn. Disabled by default \u2014 `wait` is refused unless opted in.",
+        "properties": {
+          "default_seconds": {
+            "anyOf": [
+              {
+                "exclusiveMinimum": 0,
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Default Seconds"
+          },
+          "enabled": {
+            "default": false,
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "max_seconds": {
+            "default": 50.0,
+            "exclusiveMinimum": 0,
+            "title": "Max Seconds",
+            "type": "number"
+          }
+        },
+        "title": "WaitConfig",
+        "type": "object"
+      }
+    },
+    "additionalProperties": false,
+    "properties": {
+      "adhoc_plans": {
+        "$ref": "#/$defs/AdhocPlans"
+      },
+      "approvals": {
+        "additionalProperties": {
+          "$ref": "#/$defs/Approval"
+        },
+        "title": "Approvals",
+        "type": "object"
+      },
+      "bootstrap": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/BootstrapDef"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "classification": {
+        "$ref": "#/$defs/Classification"
+      },
+      "description": {
+        "default": "",
+        "title": "Description",
+        "type": "string"
+      },
+      "finalize": {
+        "anyOf": [
+          {
+            "$ref": "#/$defs/FinalizeDef"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null
+      },
+      "http_checks": {
+        "additionalProperties": {
+          "$ref": "#/$defs/HttpCheck"
+        },
+        "title": "Http Checks",
+        "type": "object"
+      },
+      "instructions": {
+        "additionalProperties": {
+          "$ref": "#/$defs/ToolInstructions"
+        },
+        "title": "Instructions",
+        "type": "object"
+      },
+      "linkages": {
+        "items": {
+          "$ref": "#/$defs/Linkage"
+        },
+        "title": "Linkages",
+        "type": "array"
+      },
+      "loop_guard": {
+        "$ref": "#/$defs/LoopGuard"
+      },
+      "max_executions_per_session": {
+        "anyOf": [
+          {
+            "minimum": 1,
+            "type": "integer"
+          },
+          {
+            "type": "null"
+          }
+        ],
+        "default": null,
+        "title": "Max Executions Per Session"
+      },
+      "max_loop_depth": {
+        "default": 3,
+        "minimum": 1,
+        "title": "Max Loop Depth",
+        "type": "integer"
+      },
+      "outbound": {
+        "$ref": "#/$defs/OutboundConfig"
+      },
+      "patterns": {
+        "items": {
+          "$ref": "#/$defs/PatternDef"
+        },
+        "title": "Patterns",
+        "type": "array"
+      },
+      "rules": {
+        "additionalProperties": {
+          "$ref": "#/$defs/ToolRule"
+        },
+        "title": "Rules",
+        "type": "object"
+      },
+      "sessions": {
+        "$ref": "#/$defs/SessionsConfig"
+      },
+      "superflows": {
+        "items": {
+          "$ref": "#/$defs/SuperflowDef"
+        },
+        "title": "Superflows",
+        "type": "array"
+      },
+      "tags": {
+        "additionalProperties": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "title": "Tags",
+        "type": "object"
+      },
+      "version": {
+        "default": 1,
+        "title": "Version",
+        "type": "integer"
+      },
+      "wait": {
+        "$ref": "#/$defs/WaitConfig"
+      }
+    },
+    "title": "Policy",
+    "type": "object"
+  },
+  "note": "Golden snapshot of the policy DSL grammar. Regenerate with `uv run python tests/schema_guard.py --write` ONLY after an intended change \u2014 see dev-notes/0001.",
+  "schema_version": 1
+}

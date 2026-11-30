@@ -1,0 +1,32 @@
+name: order, evidence and binding are enforced; a correct run completes
+covers: [C.4]
+policy:
+  classification: {default: gated, blocked: [ops__delete_volume]}
+  patterns:
+    - name: diagnose-then-fix
+      steps:
+        - {name: triage, tools: [ops__get_status], min_calls: 1, max_calls: 4}
+        - name: remediate
+          tools: [ops__restart]
+          requires:
+            - {tools: [ops__get_status], return: {path: health, equals: degraded}}
+            - {tools: [ops__get_status], return: {path: service}, arg_to_match_return: service}
+  loop_guard: {max_calls_per_execution: 12, max_repeat_identical: 1}
+session: {pattern: diagnose-then-fix}
+calls:
+  - {tool: ops__delete_volume, args: {name: prod}, reason: cleanup, expect: {refuse: TOOL_BLOCKED}}
+  - {tool: ops__restart, args: {service: db}, reason: just do it, expect: {refuse: STEP_UNMET}}
+  - tool: ops__get_status
+    args: {service: db}
+    reason: triage
+    returns: {service: db, health: degraded}
+    expect: allow
+    tool_gets: {service: db}
+  - {tool: ops__restart, args: {service: payments}, reason: other one, expect: {refuse: PREREQ_UNMET}}
+  - {tool: ops__get_status, args: {service: db}, reason: triage, expect: {refuse: REPEAT_CALL}}
+  - tool: ops__restart
+    args: {service: db}
+    reason: observed degraded
+    returns: {service: db, restarted: true}
+    expect: allow
+  - {tool: ops__get_status, args: {service: db}, reason: too late, expect: {refuse: STEP_PASSED}}

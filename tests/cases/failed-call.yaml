@@ -1,0 +1,15 @@
+name: a call the host reports as failed is not evidence and does not satisfy a step
+policy:
+  classification: {default: gated}
+  patterns:
+    - name: look-then-act
+      steps:
+        - {name: look, tools: [ops__get_status], min_calls: 1, max_calls: 4}
+        - {name: act, tools: [ops__restart], requires: [ops__get_status]}
+  loop_guard: {max_calls_per_execution: 12, max_repeat_identical: 3}
+session: {pattern: look-then-act}
+calls:
+  - {tool: ops__get_status, args: {service: db}, reason: look, fails: connection reset, expect: allow}
+  - {tool: ops__restart, args: {service: db}, reason: act anyway, expect: {refuse: STEP_UNMET}}
+  - {tool: ops__get_status, args: {service: db}, reason: look again, returns: {health: degraded}, expect: allow}
+  - {tool: ops__restart, args: {service: db}, reason: now act, returns: {restarted: true}, expect: allow}

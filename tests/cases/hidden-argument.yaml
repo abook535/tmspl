@@ -1,0 +1,35 @@
+name: a hidden argument is filled in from an earlier result; the model's own value is dropped; the id is not shown
+policy:
+  classification: {default: gated}
+  patterns:
+    - name: approve
+      steps:
+        - {name: ask, tools: [ops__request_approval]}
+        - {name: check, tools: [ops__check_approval], max_calls: 3}
+  rules:
+    ops__request_approval:
+      redact_result: [approval_id]
+    ops__check_approval:
+      repeatable: true
+      inject_args:
+        approval_id: {tools: [ops__request_approval], path: approval_id}
+session: {pattern: approve}
+calls:
+  - tool: ops__request_approval
+    args: {ticket: T-1}
+    reason: need approval
+    returns: {ticket: T-1, approval_id: ap-123, status: pending}
+    expect: allow
+    model_sees: {ticket: T-1, status: pending}
+  - tool: ops__check_approval
+    args: {ticket: T-1}
+    reason: check
+    returns: {approved: true}
+    expect: allow
+    tool_gets: {ticket: T-1, approval_id: ap-123}
+  - tool: ops__check_approval
+    args: {ticket: T-1, approval_id: forged}
+    reason: with my own id
+    returns: {approved: true}
+    expect: allow
+    tool_gets: {ticket: T-1, approval_id: ap-123}

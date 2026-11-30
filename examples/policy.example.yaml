@@ -1,0 +1,421 @@
+# stratigate policy — fully documented example.
+#
+# Copy to policy.yaml (or point STRATIGATE_POLICY at a file) to enable the
+# control gateway. Without a policy, stratigate runs as a plain proxy.
+#
+# Tool names everywhere are CANONICAL: "{upstream}__{tool}" (double
+# underscore, matching the lazy dispatcher names; advertised passthrough
+# names like "{upstream}_{tool}" are mapped automatically). Every tool-name
+# entry may be an fnmatch pattern ("ops__*").
+
+# The DSL SCHEMA this policy is written against (not a policy revision number
+# — stratigate versions policy CONTENT by fingerprint, automatically). The
+# current schema is 1. Omit it and the oldest schema is assumed.
+version: 1
+
+description: >
+  Example policy for an ops upstream: investigation is cheap and repeatable,
+  remediation is gated behind evidence, destruction is impossible.
+
+# How each upstream tool is fronted (PLAN.md §3.2):
+#   gated   — callable only inside an active execution, at a legal step,
+#             with execution_id + reason; recorded in the ledger
+#   logged  — pass-through, but recorded in the ledger
+#   open    — pass-through, unrecorded
+#   blocked — never callable through the gateway. By default blocked tools
+#             stay ADVERTISED and attempts to call them are refused and
+#             ledgered (rogue attempts are provenance); hide_blocked: true
+#             removes them from listings instead.
+classification:
+  default: gated
+  open:    ["ops__ping"]
+  logged:  ["ops__get_docs*"]
+  blocked: ["ops__delete_*", "ops__drop_*"]
+  hide_blocked: false
+
+# Named tool-call patterns the LLM may execute. Steps run IN ORDER; within a
+# step the listed tools may be called in any order. A step "unlocks" the next
+# one once it has min_calls successful calls.
+#
+# `requires` clauses gate on the REMEMBERED results of this execution:
+#   - tools + min_count               -> N prior successful calls of these
+#   - + return: path (+ equals|contains) -> a prior result must prove a
+#                                        value ("*" in a path fans out over
+#                                        lists)
+#   - + arg_to_match_return           -> the gated call's own argument must
+#                                        equal a value returned at
+#                                        return.path in a prior result — the
+#                                        model can only act on what it
+#                                        inspected.
+patterns:
+  - name: diagnose-then-remediate
+    description: >
+      Look before you touch: at least one diagnostic read must precede any
+      remediation, the remediation step only opens if the diagnostics
+      actually showed a problem, and only inspected services can be touched.
+    steps:
+      - name: triage
+        tools: [ops__get_status, ops__list_alerts, ops__read_logs]
+        min_calls: 1        # at least one triage call before moving on
+        max_calls: 8        # no unbounded log-spelunking
+      - name: remediate
+        tools: [ops__restart_service]
+        min_calls: 0        # remediation is optional…
+        max_calls: 1        # …but never more than one restart per iteration
+        requires:
+          - tools: [ops__get_status]          # some earlier get_status in
+            return:
+              path: health                      # THIS execution must have
+              equals: degraded                  # reported health == degraded
+            note: "no restart without observed degradation"
+          - tools: [ops__get_status]
+            return:
+              path: service                     # the restart call's `service`
+            arg_to_match_return: service        # argument must be one the
+            note: "only restart what you inspected"   # model actually saw
+      - name: verify
+        tools: [ops__get_status]
+        min_calls: 1        # always confirm the state you left things in
+
+  - name: read-only-survey
+    description: Pure investigation, no side effects.
+    steps:
+      - name: survey
+        tools: [ops__get_status, ops__list_alerts, ops__read_logs, ops__list_services]
+        min_calls: 1
+        max_calls: 20
+
+  # A reusable four-phase SHAPE. Each step's min_calls encodes one clause:
+  #   gather    — call AT LEAST ONE of these, in any order, as many as needed
+  #   checkpoint— then you SHOULD call open_change (required to go further)
+  #   remediate — then, IF you think you need to, apply any of these
+  #   close     — then you CAN close (optional finish)
+  # Steps advance forward only: once you open the change you can't go back to
+  # gathering (start a new execution for that), and remediation/close are
+  # unreachable until the checkpoint is met.
+  - name: gather-checkpoint-remediate-close
+    description: >
+      Gather evidence (>=1 read, any order, repeatable), record a required
+      change checkpoint, optionally remediate, then optionally close.
+    steps:
+      - name: gather
+        tools: [ops__get_status, ops__list_alerts, ops__read_logs]
+        min_calls: 1        # >= one evidence call before anything else unlocks
+        # no max_calls => unbounded; tools in a step are unordered
+      - name: checkpoint
+        tools: [ops__open_change]
+        min_calls: 1        # required — the "you should call d" step
+        max_calls: 1        # recorded once per iteration
+      - name: remediate
+        tools: [ops__scale_service, ops__rollback, ops__drain_node]
+        min_calls: 0        # optional — only "if you think you need to"
+      - name: close
+        tools: [ops__close_change]
+        min_calls: 0        # optional finish ("you can"); set 1 to require it
+        max_calls: 1
+
+  # The §15 STICKY-TICKET loop: diagnose -> open a singleton change ticket ->
+  # check approval -> fix only when approved. Re-run the WHOLE pattern as many
+  # times as needed (recount continue): the ticket is reused, not re-created,
+  # so re-diagnosis (world self-resolved, or approver said "re-diagnose") never
+  # opens a second ticket. See the check_ticket rules below.
+  - name: diagnose-approve-fix
+    description: >
+      Diagnose, open a session-singleton change ticket, then fix only once it
+      is approved. Safe to re-run — the ticket persists across re-diagnosis.
+    steps:
+      - name: diagnose
+        tools: [ops__get_status, ops__read_logs]
+        min_calls: 1        # re-runs fresh each pass (re-observe the world)
+      - name: ticket
+        tools: [ops__open_change_ticket]
+        min_calls: 1
+        max_calls: 1
+      - name: check
+        tools: [ops__check_ticket]
+        min_calls: 1        # re-reads the ticket's approval status each pass
+      - name: fix
+        tools: [ops__rollback]
+        min_calls: 0
+        requires:
+          - tools: [ops__check_ticket]
+            return:
+              path: status
+              equals: approved
+            scope: session  # approved anywhere this session (survives re-runs)
+
+  # APPROVAL BLOCK: the steps inside `approved_by` are BUNDLED. The model
+  # works through `diagnose` freely, then DECLARES every call it means to
+  # make in the block, with its arguments:
+  #   declare_actions(execution_id, actions=[
+  #       {tool: ops__fix_red,   args: {group: alpha}},
+  #       {tool: ops__fix_green, args: {group: alpha}}], reason=...)
+  # The arguments are FROZEN and the host is handed an approval request
+  # showing that exact list (with the intent and the results so far). Until
+  # the host reports the decision, no call is let through in the execution.
+  # Once approved, the model TRIGGERS each declared call; the arguments it
+  # passes then are ignored and the declared ones used, and a call it did not
+  # declare is refused. So what was approved is what runs. Steps after the
+  # block (`note`) are ordinary: called directly, with their own arguments.
+  # One step can be put under an approval with `approval: <name>` on the step.
+  - name: diagnose-declare-fix
+    description: >
+      Diagnose freely, then declare the fixes and run them only once approved.
+    steps:
+      - name: diagnose
+        tools: [ops__get_status, ops__read_logs]
+        min_calls: 1
+      - approved_by: change-approval
+        steps:
+          - name: fix
+            tools: [ops__fix_red, ops__fix_green]
+            min_calls: 1
+            max_calls: 4
+      - name: note
+        tools: [ops__update_incident]
+        min_calls: 0
+
+# Tool instructions — text wrapped around a tool's ADVERTISED description
+# (the tool listing, and describe_tool on the lazy path), whatever its
+# classification. Keys work like `rules` keys: a tool name, an fnmatch
+# pattern, or `tag:<name>`. `pre` is prepended and `post` appended; when
+# several keys match, their texts stack in the order the keys appear here.
+# Built into a lookup when the policy loads; edits apply on the next listing.
+#
+#   instructions:
+#     ops__restart_service:
+#       pre: Restart only the service get_status reported as degraded.
+#       post: Never restart a dependency speculatively.
+#     "ops__*":
+#       post: Every ops call is audited — cite the ticket id in `reason`.
+
+# Global per-tool rules — enforced in EVERY pattern and ad-hoc plan, on top
+# of whatever the pattern says. Keys are fnmatch patterns.
+#
+# THE VALUE VAULT (redact_result / hide_params / inject_args):
+# some values should never pass through the LLM at all — e.g. an approval id
+# that the model could otherwise obtain elsewhere and use to fake a call.
+#   redact_result — dot-paths stripped from this tool's results everywhere
+#                   the LLM can see them (returned result, recount ledger,
+#                   get_ledger previews, repeat-call echoes). The full value
+#                   stays in session storage.
+#   hide_params   — input args removed from the advertised schema.
+#   inject_args   — hidden args the gate resolves from STORED results of
+#                   earlier calls and injects into the upstream call. When
+#                   several stored values exist, match_arg/match_path
+#                   correlate (e.g. by ticket) and select picks among ties.
+#                   LLM-supplied values for these args are always discarded.
+rules:
+  ops__restart_service:
+    max_calls_per_session: 3      # hard provenance-backed ceiling per session
+    mutating: true                # success resets identical-call repeat
+                                  # counters: rechecking after a change is a
+                                  # legitimate recheck, not a doom loop
+    requires:
+      - tools: [ops__get_status]
+        return:
+          path: health
+          equals: degraded
+
+  # Every successful call of this tool owes the `scale-ok` check (defined
+  # under `http_checks`, below); ops__update_incident is refused until its
+  # verdict is a pass. Just `http_check: scale-ok` names the check and gates
+  # nothing here. A pattern STEP may name one too (`http_check: scale-ok` on
+  # the step): then only calls made in that step are checked, and every later
+  # step of that pattern waits for the verdict.
+  ops__scale_service:
+    http_check:
+      check: scale-ok
+      gates: [ops__update_incident]   # refused until the verdict is a pass
+      scope: execution                # where verdicts are looked for (default)
+
+  ops__request_approval:
+    redact_result: ["approval_id"]    # STRIP form: the LLM never sees the id
+
+  ops__check_approval:
+    repeatable: true                  # POLL: the verdict changes out of band;
+                                      # re-checking must not be refused as a
+                                      # repeat (which would echo a stale verdict)
+    redact_result: ["approval_id"]   # the check may echo the id back; hide it here too
+    inject_args:
+      approval_id:                    # hidden from the advertised schema
+        tools: [ops__request_approval]
+        path: approval_id             # value location in the stored result
+        match_arg: ticket             # this call's `ticket` arg selects the
+        match_path: ticket            # stored approval with the same ticket
+        scope: session                # search the whole session (or: execution)
+        select: latest                # among remaining ties
+        required: true                # unresolvable => refuse the call
+
+  # redact_result ALIAS form — instead of stripping a value, replace it with a
+  # stable stand-in TOKEN the LLM can hold and pass around. stratigate maps the
+  # token back to the real value before forwarding upstream; the real value
+  # (here a ServiceNow sys_id) never appears in any LLM-facing view. Use this
+  # (vs inject_args) when the model needs a handle to refer to or pass on.
+  ops__create_incident:
+    redact_result:
+      - path: sys_id                  # real id e.g. "INC0012345 / a1b2c3..."
+        alias: snow                   # LLM sees e.g. "snow-3f9a2b1c"
+  # When the LLM later passes that "snow-..." token as an argument to ANY tool
+  # (e.g. ops__update_incident sys_id=snow-3f9a2b1c), stratigate de-tokenizes
+  # it to the real sys_id before forwarding upstream — automatically, no rule
+  # required on the consuming tool. The real id never re-enters the LLM.
+
+  # The change ticket. Its id is kept out of what the LLM sees (vault).
+  ops__open_change_ticket:
+    redact_result: ["ticket_id"]      # the LLM never holds the ticket id (vault)
+
+  ops__check_ticket:
+    repeatable: true                  # POLL: re-check the ticket's approval
+                                      # status across iterations without a
+                                      # stale-result repeat refusal
+    redact_result: ["ticket_id"]   # the check may echo the id back; hide it here too
+    inject_args:
+      ticket_id:                      # hidden; gateway supplies it from the
+        tools: [ops__open_change_ticket]   # sticky ticket so the agent re-checks
+        path: ticket_id                    # the SAME ticket every pass
+        scope: session
+
+# HTTP CHECKS — an outside service must pass a tool's RESULT. Each is defined
+# here once, by name, and referred to from a tool rule or a pattern step with
+# `http_check: <name>`. TMSPL does not make the request: when a checked call
+# succeeds, it builds the request below and hands it to the host (on the
+# finished call's `.due`); the host makes it and gives the reply back
+# (gate.report_check). TMSPL then judges the reply against `expect`. Each
+# checked call needs its own pass.
+http_checks:
+  scale-ok:
+    method: POST                    # POST (default) | PUT | PATCH
+    url: "https://checks.internal/validate/scale"   # must match outbound.allowlist
+    headers: { X-Checked-For: "ops" }   # not for secrets: the host adds its
+                                        # own credentials when it makes the request
+    timeout: 10                     # seconds; for the host to apply
+    # The JSON body. Only what the LLM may see is ever sent (redactions
+    # apply), e.g. {"tool": "ops__scale_service",
+    #               "args": {"service": "api", "replicas": 6},
+    #               "result": {...}}
+    send:
+      tool: true                    # the tool's name (default true)
+      args: [service, replicas]     # false (default) | true = all | a list
+      result: true                  # the tool's result (default true)
+      session_goal: false           # the session's goal (default false)
+    # REQUIRED: what the reply must hold to count as a PASS. Anything else
+    # is a fail: a different value, the path missing, a request that
+    # failed, or one whose fate the host cannot say. Three forms:
+    #   { path: verdict, equals: pass }         the value equals this
+    #   { path: checks.*.status, contains: ok } the value contains this
+    #   { path: approved_by }                   the path merely exists
+    # ("*" in a path fans out over lists, as in `requires`.) So a reply of
+    # {"verdict": "pass", "checked_by": "capacity-bot"} passes below, and
+    # {"verdict": "fail", "why": "over quota"} does not.
+    expect:
+      path: verdict
+      equals: pass
+
+# Anti-doom-loop guards, enforced on every execution.
+loop_guard:
+  max_calls_per_execution: 30   # successful-call budget; exhausted -> recount
+  max_repeat_identical: 1       # identical (tool, args) repeats allowed; a
+                                # repeat is refused with the prior result
+                                # echoed back
+
+# The native `wait` tool (disabled by default). When enabled, the LLM may call
+# wait(execution_id, reason, seconds?) to BLOCK server-side for up to
+# max_seconds — somewhere to park while an out-of-band approval is granted,
+# instead of busy-polling. It is a timer, not an approval signal: on return the
+# LLM re-checks the approval, calls wait again, or recount(decision="suspend")
+# for a long wait. Set max_seconds BELOW your MCP client's request timeout so
+# the call returns cleanly rather than erroring on the transport.
+wait:
+  enabled: true
+  max_seconds: 50
+
+# Constraints on patterns the LLM builds on the fly via submit_plan.
+adhoc_plans:
+  enabled: true
+  allowed_tools: ["ops__*"]   # null => any non-blocked gated tool
+  max_steps: 8
+
+# APPROVALS — each is defined here once, by name, and named in a pattern on a
+# step (`approval: <name>`) or a block of steps (`approved_by: <name>`); see
+# the diagnose-declare-fix pattern. TMSPL asks nobody anything and keeps no
+# clock: it hands the host the request, and the host reports the decision
+# (gate.report_approval). A request that lapses is reported as denied.
+approvals:
+  change-approval:
+    max_actions: 4                     # the most calls one declaration may hold
+    expires: 3600                      # seconds; handed to the host with the request
+    description: A change to a production service.   # shown to the approver
+
+# LINKAGE — fire a SUBSEQUENT call off a control-plane transition. When the LLM
+# calls a control tool (`on`, one of: open_session, declare_superflow,
+# execute_pattern, submit_plan, recount, resume_execution, declare_actions,
+# close_session),
+# stratigate ALSO makes `call` — an MCP tool on a configured upstream, or an
+# HTTP request. `map` is the KEY TRANSFORM: each entry is
+#   linked_arg: <source>     where <source> is one of
+#       args.<dot.path>      a value the LLM sent to the control tool
+#       result.<dot.path>    a value the control call returned
+#       const:<text>         a literal (JSON-parsed when possible)
+#       args | result        the whole args / result dict
+# so the keys the control call used are SWAPPED for the keys the linked call
+# wants (e.g. result.gate_session_id -> external_id).
+#
+# This is the declarative form of samplemcp's hard-coded gnopticon mirror:
+# open_super_session -> open_super_session_remote(external_id=super_id, ...),
+# start_sub_sequence -> register_sub_sequence(super_external_id=super_id,
+# flow_name=flow, ...), close_super -> close_super_session_remote(...). Each is
+# one linkage below.
+#
+#   when:     ok (default) fires only on a successful transition; always fires
+#             even when the control call raised (linked call gets result=null).
+#   on_error: warn (default) is best-effort — a failed linked call is logged and
+#             ledgered but the transition still returns; fail surfaces the error
+#             (the transition is already recorded and is NOT rolled back).
+# Linked calls bypass the gate (they are stratigate's own calls) and are
+# recorded in the provenance ledger as `stratigate.linkage:<name>` rows.
+linkages:
+  # NOTE: the key is `trigger:`, not `on:`, which YAML 1.1 reads as the
+  # boolean true unless quoted.
+  #
+  # Mirror each session open to an external audit MCP server (key swap:
+  # gate_session_id -> external_id). Hard: if the mirror is down, the open fails.
+  - name: mirror-open-to-audit
+    trigger: open_session
+    call:
+      mcp: "audit__open_record"            # canonical {upstream}__{tool}
+    map:
+      external_id: result.gate_session_id
+      goal:        args.goal
+      reason:      args.reason
+    when: ok
+    on_error: fail
+
+  # Mirror every iteration boundary to an HTTP collector (best-effort). The
+  # recount's own fields are remapped to the collector's schema.
+  - name: mirror-recount-to-collector
+    trigger: recount
+    call:
+      http:
+        method: POST
+        url: "https://obs.internal/api/v1/iterations/{external_id}"
+        headers: { X-Source: "stratigate" }  # not for secrets: the host adds
+                                             # its own credentials when it
+                                             # makes the request
+        send: json
+    map:
+      external_id: args.execution_id       # also fills the {external_id} in url
+      outcome:     args.decision
+      note:        args.summary
+      source:      const:stratigate
+    when: ok
+    on_error: warn
+
+# Optional: cap the number of executions (strategy-loop iterations) per
+# session. null = unlimited; recount pressure still applies.
+# Addresses an HTTP linkage or an http_check may name. One whose address is
+# not matched here is never sent; it is recorded as failed.
+outbound:
+  allowlist: ["https://obs.internal/*", "https://checks.internal/*"]
+
+max_executions_per_session: null

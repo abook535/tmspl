@@ -1,0 +1,96 @@
+# stratigate policy — superflow + nested-loop example (dev-note 0006).
+#
+# A long-running investigation: PLAN what to look into, WORK through the
+# planned leads (each lead its own nested loop of fetch/verify iterations),
+# REVIEW, then plan again — cycle after cycle, for as long as the goal needs.
+#
+# Point STRATIGATE_POLICY at this file (or copy it to policy.yaml), then
+# get_policy(), then open_session(goal=..., reason=..., policy_version=<from
+# get_policy>, superflow="investigation") — or declare_superflow afterwards.
+#
+# Tool names are canonical "{upstream}__{tool}"; `kb` stands in for whatever
+# knowledge-base upstream you front.
+
+version: 1
+
+description: >
+  A plan -> work -> review investigation loop. The gate, not the model,
+  decides which kind of work may happen next, and every cycle leaves a
+  one-line summary in the session recap.
+
+classification:
+  default: gated
+  open: [kb__ping]
+
+patterns:
+  - name: strategy
+    description: Review the board and commit a plan of leads for this cycle.
+    steps:
+      - {name: orient, tools: [kb__summary, kb__list_open_leads], max_calls: 4}
+      - {name: commit, tools: [kb__commit_plan], max_calls: 1}
+
+  - name: work-lead
+    description: Work one planned lead — chase its sources in a nested loop.
+    steps:
+      - {name: claim, tools: [kb__claim_lead], max_calls: 1}
+      - name: chase
+        loop: {patterns: [chase-source]}
+        min_calls: 1
+        max_calls: 6           # caps iterations STARTED; min counts satisfied ones
+      - name: record
+        tools: [kb__report_lead]
+        max_calls: 1
+        requires:
+          - {tool: kb__verify, scope: subtree,
+             note: report only what a child iteration actually verified}
+
+  - name: chase-source
+    description: One source for the current lead.
+    steps:
+      - {name: fetch, tools: [kb__fetch], max_calls: 2}
+      - {name: verify, tools: [kb__verify], max_calls: 1}
+
+  - name: debrief
+    description: What did this cycle establish, and what is still open?
+    steps:
+      - {name: review, tools: [kb__summary], max_calls: 2}
+      - name: write
+        tools: [kb__write_debrief]
+        max_calls: 1
+        requires:
+          - {tool: kb__report_lead, scope: cycle,
+             note: debrief a cycle only after at least one lead was reported}
+
+rules:
+  kb__claim_lead:
+    # The lead to claim comes from THIS cycle's committed plan.
+    inject_args:
+      plan_id: {tools: [kb__commit_plan], path: plan_id, scope: cycle}
+
+superflows:
+  - name: investigation
+    description: Plan, work the planned leads, review — repeat.
+    max_cycles: 30
+    stages:
+      - name: plan
+        patterns: [strategy]
+        iterations: {min: 1, max: 2}
+        next: [work]
+      - name: work
+        patterns: [work-lead]
+        # as many satisfied work iterations as the plan listed leads,
+        # clamped to the stage's 1..12
+        iterations: {min: 1, max: 12}
+        min_from: {tools: [kb__commit_plan], path: leads, measure: length}
+        next: [review]
+      - name: review
+        patterns: [debrief]
+        iterations: {min: 1, max: 2}
+        rollup: true
+        next: [plan]
+
+loop_guard:
+  max_calls_per_execution: 20
+  max_repeat_identical: 1
+
+max_loop_depth: 2

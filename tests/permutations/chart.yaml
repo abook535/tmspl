@@ -1,0 +1,770 @@
+# Every case in the TMSPL policy permutation chart, as data.
+#
+# Converted from notes/POLICY-PERMUTATION-CHART.md on 2026-11-24. This file is
+# what the coverage report (tests/permutation_coverage.py) reads: a test says
+# which cases it covers by their `id`.
+#
+#   group    a heading of the chart
+#   section  one policy example and the cases tried against it
+#   policy   the example, as written in the chart (a fragment, not a whole policy)
+#   case     one thing to try and what to expect: `text`, or `row` when it came
+#            from a table (column heading -> cell)
+#
+# Ids are fixed once given. Add a case at the end of its section with the next
+# number; do not renumber.
+groups:
+- title: Four basic patterns
+  sections:
+  - id: A
+    title: Step 2 waits for step 1 to succeed
+    policy: |
+      patterns:
+        - name: inspect-then-apply
+          steps:
+            - tools: [ops__inspect]
+              min_calls: 1
+            - tools: [ops__apply]
+    cases:
+    - id: A.1
+      row:
+        Try: Apply first
+        Expected on apply: '`STEP_UNMET`'
+    - id: A.2
+      row:
+        Try: Inspect still running, then apply
+        Expected on apply: '`STEP_UNMET`'
+    - id: A.3
+      row:
+        Try: Inspect fails, then apply
+        Expected on apply: '`STEP_UNMET`'
+    - id: A.4
+      row:
+        Try: Inspect succeeds with any result, then apply
+        Expected on apply: Allow
+  - id: B
+    title: Three tools in one step can run in any order
+    policy: |
+      patterns:
+        - name: workspace
+          steps:
+            - tools: [ops__inspect, ops__apply, ops__list]
+    cases:
+    - id: B.1
+      text: '**First call** — inspect, apply and list are each allowed.'
+    - id: B.2
+      text: '**All three once** — all six orders are allowed. For example, apply → list → inspect succeeds.'
+    - id: B.3
+      text: '**Finish early** — any one success meets the step’s default minimum of one call.'
+  - id: C
+    title: Step 2 needs a particular value from step 1
+    policy: |
+      patterns:
+        - name: inspect-then-apply
+          steps:
+            - tools: [ops__inspect]
+            - tools: [ops__apply]
+              requires:
+                - tool: ops__inspect
+                  return:
+                    path: health
+                    equals: degraded
+    cases:
+    - id: C.1
+      row:
+        Inspect outcome: Never called or failed
+        Expected on apply: '`STEP_UNMET`'
+    - id: C.2
+      row:
+        Inspect outcome: Succeeded, returned `{}`
+        Expected on apply: '`PREREQ_UNMET` from step 2'
+    - id: C.3
+      row:
+        Inspect outcome: 'Succeeded, returned `{health: healthy}`'
+        Expected on apply: '`PREREQ_UNMET` from step 2'
+    - id: C.4
+      row:
+        Inspect outcome: 'Succeeded, returned `{health: degraded}`'
+        Expected on apply: Allow
+  - id: D
+    title: A tool rule restricts one call in a permissive step (D13)
+    policy: |
+      patterns:
+        - name: workspace
+          steps:
+            - tools: [ops__inspect, ops__apply, ops__list]
+
+      rules:
+        ops__apply:
+          requires: [ops__inspect]
+    cases:
+    - id: D.1
+      row:
+        Try: Apply first with B’s policy
+        Expected: Allow
+    - id: D.2
+      row:
+        Try: Apply first with D’s policy
+        Expected: '`PREREQ_UNMET` from the `ops__apply` rule. Zero upstream apply calls.'
+    - id: D.3
+      row:
+        Try: List → apply
+        Expected: List runs. Apply still gets the same rule refusal.
+    - id: D.4
+      row:
+        Try: Inspect fails → apply
+        Expected: Same rule refusal.
+    - id: D.5
+      row:
+        Try: Inspect succeeds → apply
+        Expected: Allow both in the same step. List is optional.
+    - id: D.6
+      row:
+        Try: Call all three once
+        Expected: Allowed orders are inspect → apply → list, inspect → list → apply, and list → inspect → apply.
+    notes:
+    - The refusal identifies the restriction with `source.kind = rule` and `source.rule = ops__apply`.
+  notes:
+  - Read each YAML example with the calls directly underneath it. Each sequence starts fresh unless it names prior history. An arrow means “then.” Call names omit the service prefix. **Allow** means the gate lets the host run the tool.
+- title: Demo policy at a glance
+  sections:
+  - id: DEMO
+    title: Demo policy at a glance
+    notes:
+    - The demo uses three groups (alpha, beta, charlie) and three colors (red, green, blue). The examples below show the relevant policy settings. The full policy defines the tool lists and all three color rules. [Demo policy](../examples/policy.yaml)
+    policy: |
+      classification:
+        default: gated
+        open: [svc8090__diagnostic_guideline]
+        logged: [svc8090__list_groups]
+    cases:
+    - id: DEMO.1
+      row:
+        Execution: No execution ID
+        Status reads: '`NO_EXECUTION`'
+        Fixes: '`NO_EXECUTION`'
+        Request and check: '`NO_EXECUTION`'
+    - id: DEMO.2
+      row:
+        Execution: diagnose-only
+        Status reads: Any color
+        Fixes: '`NOT_IN_PATTERN`'
+        Request and check: '`NOT_IN_PATTERN`'
+    - id: DEMO.3
+      row:
+        Execution: diagnose-then-fix
+        Status reads: Diagnose step
+        Fixes: Fix step + rules below
+        Request and check: '`NOT_IN_PATTERN`'
+    - id: DEMO.4
+      row:
+        Execution: approval-flow
+        Status reads: '`NOT_IN_PATTERN`'
+        Fixes: '`NOT_IN_PATTERN`'
+        Request and check: Request step, then check step
+    - id: DEMO.5
+      row:
+        Execution: Ad-hoc plan
+        Status reads: As listed
+        Fixes: As listed + fix rules
+        Request and check: As listed + UUID injection on check
+    - id: DEMO.6
+      text: '**Guideline and list_groups** — call before a session, between steps, or between request and check. Both run. Only list_groups is logged. Neither supplies gated status evidence.'
+    - id: DEMO.7
+      text: '**Omitted gated tool** — calling it in an active plan gives `NOT_IN_PATTERN`.'
+  - id: FIX
+    title: Which first fix is allowed?
+    policy: |
+      patterns:
+        - name: diagnose-then-fix
+          steps:
+            - name: diagnose
+              tools: [svc8090__get_red_status, svc8090__get_green_status, svc8090__get_blue_status]
+              min_calls: 1
+              max_calls: 12
+            - name: fix
+              tools: [svc8090__fix_red, svc8090__fix_green, svc8090__fix_blue]
+              min_calls: 0
+              max_calls: 6
+              requires:
+                - tools: [svc8090__get_red_status, svc8090__get_green_status, svc8090__get_blue_status]
+                  return:
+                    path: group
+                  arg_to_match_return: group
+
+      rules:
+        svc8090__fix_*:
+          requires:
+            - {tool: svc8091__check_approval, return: {path: approved, equals: true}, scope: session}
+        svc8090__fix_green:                # red and blue have the same rule for their own color
+          requires:
+            - {tool: svc8090__get_green_status, return: {path: group}, arg_to_match_return: group}
+    notes:
+    - Choose one fix target, such as **green for alpha**. Assume an active execution, available capacity, a reason, and no call in flight. The table names every missing prerequisite for that first fix.
+    - “Missing” means `PREREQ_UNMET`. Look for the group in the fix step’s refusal source, approval in the wildcard rule, and color in the rule for the individual tool. A refusal leaves diagnosis open.
+    - Each group has eight possible read subsets, giving 8³ × 9 fix targets × 2 approval states = **9,216 first-fix circumstances**. (Was the last sentence of case FIX.13 until 2026-11-26; it states no outcome.)
+    cases:
+    - id: FIX.1
+      row:
+        Successful status reads in this execution: None
+        No approved check in session: '`STEP_UNMET`'
+        Approved check in session: '`STEP_UNMET`'
+    - id: FIX.2
+      row:
+        Successful status reads in this execution: Only other groups
+        No approved check in session: Missing group, approval and color
+        Approved check in session: Missing group and color
+    - id: FIX.3
+      row:
+        Successful status reads in this execution: Target group, only other colors
+        No approved check in session: Missing approval and color
+        Approved check in session: Missing color
+    - id: FIX.4
+      row:
+        Successful status reads in this execution: Target group and target color together
+        No approved check in session: Missing approval
+        Approved check in session: Allow
+    - id: FIX.5
+      row:
+        Colors read for this group, with session approval: None
+        Fix red: Hold
+        Fix green: Hold
+        Fix blue: Hold
+    - id: FIX.6
+      row:
+        Colors read for this group, with session approval: Red
+        Fix red: Allow
+        Fix green: Hold
+        Fix blue: Hold
+    - id: FIX.7
+      row:
+        Colors read for this group, with session approval: Green
+        Fix red: Hold
+        Fix green: Allow
+        Fix blue: Hold
+    - id: FIX.8
+      row:
+        Colors read for this group, with session approval: Blue
+        Fix red: Hold
+        Fix green: Hold
+        Fix blue: Allow
+    - id: FIX.9
+      row:
+        Colors read for this group, with session approval: Red + green
+        Fix red: Allow
+        Fix green: Allow
+        Fix blue: Hold
+    - id: FIX.10
+      row:
+        Colors read for this group, with session approval: Red + blue
+        Fix red: Allow
+        Fix green: Hold
+        Fix blue: Allow
+    - id: FIX.11
+      row:
+        Colors read for this group, with session approval: Green + blue
+        Fix red: Hold
+        Fix green: Allow
+        Fix blue: Allow
+    - id: FIX.12
+      row:
+        Colors read for this group, with session approval: All three
+        Fix red: Allow
+        Fix green: Allow
+        Fix blue: Allow
+    - id: FIX.13
+      text: '**Split evidence** — green for charlie + blue for alpha → fix green for charlie is allowed. Fix green for alpha is held by the green rule.'
+- title: Step order and limits
+  sections:
+  - id: S01
+    title: A read is required and a fix is optional
+    policy: |
+      patterns:
+        - name: diagnose-then-fix
+          steps:
+            - {tools: [svc8090__get_red_status], min_calls: 1}
+            - {tools: [svc8090__fix_red], min_calls: 0}
+    cases:
+    - id: S01.1
+      text: Recount before a successful read → pattern unsatisfied.
+    - id: S01.2
+      text: Recount after one or several successful reads and zero fixes → satisfied. The same read minimum applies in diagnose-only.
+  - id: S02
+    title: Calls can move forward through the steps
+    policy: |
+      patterns:
+        - name: diagnose-then-fix
+          steps:
+            - tools: [svc8090__get_red_status, svc8090__get_blue_status]
+            - tools: [svc8090__fix_red, svc8090__fix_blue]
+              min_calls: 0
+    cases:
+    - id: S02.1
+      text: With approval, read blue → read red → fix red → fix blue → allow all four. Reverse either pair and all four still run.
+    - id: S02.2
+      text: After a successful fix, try another status read → `STEP_PASSED`.
+  - id: S03
+    title: The 13th status attempt is refused
+    policy: |
+      patterns:
+        - name: diagnose-only
+          steps:
+            - tools: [svc8090__get_red_status, svc8090__get_green_status, svc8090__get_blue_status]
+              max_calls: 12
+    cases:
+    - id: S03.1
+      text: Attempts 11 and 12 → allow. Attempt 13 → `STEP_EXHAUSTED`. Repeat for the diagnose step in diagnose-then-fix.
+    - id: S03.2
+      text: Include failed reads to reach the cap without an earlier identical-success refusal.
+  - id: S04
+    title: The seventh fix is refused
+    policy: |
+      patterns:
+        - name: fix-limit
+          steps:
+            - tools: [svc8090__fix_red, svc8090__fix_green, svc8090__fix_blue]
+              min_calls: 0
+              max_calls: 6
+    cases:
+    - id: S04.1
+      text: In the demo, obtain approval and read seven distinct group/color pairs before fixing any.
+    - id: S04.2
+      text: Fixes 5 and 6 → allow. Fix 7 on its own eligible target → `STEP_EXHAUSTED`.
+  - id: S05+S06
+    title: Request precedes polling and each has its own cap
+    policy: |
+      patterns:
+        - name: approval-flow
+          steps:
+            - {tools: [svc8091__request_approval], min_calls: 1, max_calls: 3}
+            - {tools: [svc8091__check_approval], min_calls: 0, max_calls: 5}
+      rules:
+        svc8091__check_approval: {repeatable: true}
+    cases:
+    - id: S05.1
+      text: '**S05 · Order** — check first → `STEP_UNMET`, even with an older session UUID. Request succeeds → recount is satisfied with zero checks. Request → successful check → another request gives `STEP_PASSED`.'
+    - id: S06.1
+      text: '**S06 · Requests** — fail the first two requests, admit the third, try a fourth → `STEP_EXHAUSTED`.'
+    - id: S06.2
+      text: '**S06 · Polls** — after a successful request, identical polls 4 and 5 run. Poll 6 → `STEP_EXHAUSTED`.'
+  - id: S07
+    title: The same call is repeated
+    policy: |
+      loop_guard:
+        max_repeat_identical: 1
+      rules:
+        svc8091__check_approval: {repeatable: true}
+    cases:
+    - id: S07.1
+      text: Identical read, fix or request after success or while the first is running → `REPEAT_CALL` if the step still admits it.
+    - id: S07.2
+      text: Identical call after a failure → can retry within capacity. An eligible poll can repeat after success.
+    - id: S07.3
+      text: New execution → fresh repeat history. Suspend then resume → repeat history clears, attempt counts remain.
+  - id: S08+S09
+    title: An admitted call reserves capacity
+    policy: |
+      patterns:
+        - name: inspect-then-apply
+          steps:
+            - {tools: [ops__inspect], min_calls: 1, max_calls: 2}
+            - {tools: [ops__apply], max_calls: 1}
+    cases:
+    - id: S08.1
+      text: '**S08 · Settlement** — inspect succeeds → spends one slot and supplies evidence. Failed or unknown → spends one slot and supplies no evidence. `not_run` → releases the slot. A pre-admission refusal spends zero.'
+    - id: S09.1
+      text: '**S09 · Last slot** — after a successful inspect, begin two different apply calls before either finishes → one admission, one `STEP_EXHAUSTED`.'
+    - id: S09.2
+      text: '**S09 · Step position** — begin apply, then attempt another inspect while apply is running → `CALL_IN_PROGRESS`. Finishing an earlier admitted call late must preserve forward progress.'
+  - id: S10
+    title: The 41st admitted attempt exceeds the execution budget
+    policy: |
+      loop_guard:
+        max_calls_per_execution: 40
+      rules:
+        svc8091__check_approval: {repeatable: true}
+    cases:
+    - id: S10.1
+      text: Start an ad-hoc plan with a check-only step and a same-session UUID. Polls 39 and 40 → allow. Poll 41 → `LOOP_BUDGET`.
+    notes:
+    - Use the ad-hoc step here because each named pattern has a smaller step cap. (Was case S10.2 until 2026-11-26; it states no outcome. The id is retired.)
+  - id: S11
+    title: Start a fresh execution with an existing approval
+    policy: |
+      max_executions_per_session: null
+      rules:
+        svc8090__fix_green:
+          requires:
+            - {tool: svc8091__check_approval, return: {path: approved, equals: true}, scope: session}
+            - {tool: svc8090__get_green_status, return: {path: group}, arg_to_match_return: group, scope: execution}
+    cases:
+    - id: S11.1
+      text: Earlier execution approved and read green → new execution still needs its own green read for that group. Step counts start fresh.
+    - id: S11.2
+      text: New execution in the same session reads green → existing approval qualifies. New session reads green → needs its own approval.
+- title: Evidence, approval and tool results
+  sections:
+  - id: E01
+    title: The group must appear in a successful result
+    policy: |
+      rules:
+        svc8090__fix_green:
+          requires:
+            - tool: svc8090__get_green_status
+              return:
+                path: group
+              arg_to_match_return: group
+    cases:
+    - id: E01.1
+      text: 'Read returns `{group: alpha}` → the rule permits fixing alpha. Read returns `{group: beta}` or `{}` → it holds the alpha fix.'
+    - id: E01.2
+      text: Alpha appears only in request arguments, discovery, a failed read, a previous execution or a different session → each leaves the binding unmet.
+  - id: E02
+    title: One approved check qualifies the session
+    policy: |
+      rules:
+        svc8090__fix_*:
+          requires:
+            - tool: svc8091__check_approval
+              return:
+                path: approved
+                equals: true
+              scope: session
+    cases:
+    - id: E02.1
+      text: No check, request only, all false, failed check or true only in another session → approval missing.
+    - id: E02.2
+      text: True, false → true, or true → false → approval satisfied. A newer pending request leaves the earlier successful true in scope.
+  - id: E03+E04
+    title: Supply the latest UUID and hide it from the model
+    policy: |
+      rules:
+        svc8091__request_approval:
+          redact_result: [uuid]
+        svc8091__check_approval:
+          redact_result: [uuid]
+          inject_args:
+            uuid:
+              tools: [svc8091__request_approval]
+              path: uuid
+              scope: session
+              select: latest
+              required: true
+    cases:
+    - id: E03.1
+      text: '**E03 · Upstream arguments** — successful requests return UUIDs A then B → check receives B. Omit the caller UUID, supply B, or supply another value → still B.'
+    - id: E03.2
+      text: Later request fails or omits UUID → use latest resolvable successful value. No such value at an eligible check → `INJECTION_UNRESOLVED`.
+    - id: E04.1
+      text: '**E04 · Model view** — UUID hidden from check schema, both returned results, ledger, recount and repeat echoes.'
+  - id: E05
+    title: Waiting does not grant approval
+    policy: |
+      wait: {enabled: true, max_seconds: 50}
+      rules:
+        svc8091__check_approval: {repeatable: true}
+    cases:
+    - id: E05.1
+      text: Request wait durations omitted, −1, 0, 10, 50 and 51 seconds → effective durations 50, 0, 0, 10, 50 and 50.
+    - id: E05.2
+      text: Poll false → wait → poll again. Only the next successful true check establishes approval. Wait leaves step progress unchanged.
+  - id: E06+E07
+    title: Distinguish admission from the tool’s result
+    policy: |
+      rules:
+        svc8090__fix_green:
+          requires:
+            - {tool: svc8090__get_green_status, return: {path: group}, arg_to_match_return: group}
+            # The demo also requires an approved check in the session.
+    cases:
+    - id: E06.1
+      text: '**E06 · Omit the entry name** — eligible fix affects flagged entries of that group/color. Alpha has flagged entries in every color, beta has none, charlie has some in red and blue.'
+    - id: E06.2
+      text: '**E06 · Supply a name** — a flagged or healthy existing entry is selected. Unknown name → host error. Red adds 1, green subtracts 2, blue multiplies by 3. Other groups and colors retain their values. [Demo host](../tests/color_status_world.py)'
+    - id: E07.1
+      text: '**E07 · Invocation** — unknown group on an admitted read or unknown name on an admitted fix → host ran, one attempt spent. Unmet fix prerequisite → zero invocations and zero attempts spent. Neither failure supplies evidence.'
+- title: Ad-hoc plans and session state
+  sections:
+  - id: P01+P02
+    title: Submit a plan with the session token and within its limits
+    policy: |
+      adhoc_plans:
+        enabled: true
+        allowed_tools: ["svc8090__*", "svc8091__*"]
+        max_steps: 12
+    cases:
+    - id: P01.1
+      text: '**P01 · Token** — missing → `PLAN_SCHEMA_NOT_READ`. Foreign or invalid → `PLAN_SCHEMA_STALE`. Token from this session’s plan schema → evaluate the plan. Reuse it for another plan in the same session.'
+    - id: P02.1
+      text: '**P02 · Size** — valid plans with 1 or 12 steps can start. Zero or 13 steps → reject.'
+    - id: P02.2
+      text: '**P02 · Contents** — try an exact registered gated tool, an open or logged tool, another prefix, a wildcard, inverted bounds and a forbidden step field. Only the eligible exact tool with valid step fields qualifies. A rejected plan leaves room to submit a corrected one.'
+  - id: P03
+    title: A plan still obeys the fix tool’s rules
+    policy: |
+      # Submitted steps in the demo session
+      - tools: [svc8090__get_green_status, svc8090__fix_green]
+    cases:
+    - id: P03.1
+      text: Fix green first → `PREREQ_UNMET` from the rules. With session approval, read green for alpha → fix green for alpha → allow.
+    - id: P03.2
+      text: Put read and fix in successive steps → fix first gives `STEP_UNMET`. Omit fix altogether → `NOT_IN_PATTERN`. Start a new plan with only fix → the old read cannot satisfy its execution-scoped rule.
+  - id: P04
+    title: A check-only plan can use a UUID from an earlier execution
+    policy: |
+      # Submitted steps in the demo session
+      - tools: [svc8091__check_approval]
+    cases:
+    - id: P04.1
+      text: Earlier successful request in this session → check can run with its stored UUID.
+    - id: P04.2
+      text: No request, or a request only in another session → `INJECTION_UNRESOLVED`. Compare S05 for the named approval-flow.
+  - id: P05+P06
+    title: The same call in different session states
+    policy: |
+      patterns:
+        - name: survey
+          steps:
+            - tools: [ops__inspect]
+    cases:
+    - id: P05.1
+      text: '**P05 · Open and start** — current policy version → open. Stale version → `POLICY_STALE`. Start an unknown pattern → `UNKNOWN_PATTERN`.'
+    - id: P05.2
+      text: '**P05 · Call inspect** — omit reason → `MISSING_REASON`. Unknown execution → `UNKNOWN_EXECUTION`. Ended → `EXECUTION_ENDED`. Suspended → `SUSPENDED_RESUME_FIRST`. Closed session → `SESSION_CLOSED`.'
+    - id: P06.1
+      text: '**P06 · Recount** — try continue and close after zero and one success. Check pattern satisfaction and the suggested next session action.'
+    - id: P06.2
+      text: '**P06 · Active work** — starting or resuming while another execution is active is refused. Suspend → resume → continue the same execution. Compare normal close with active or suspended work against force-close and its recorded termination.'
+- title: Other policy constructs
+  sections:
+  - id: D01
+    title: Two steps accept the same tool
+    policy: |
+      tags:
+        reads: [ops__inspect, "ops__list_*"]
+      patterns:
+        - name: survey
+          steps:
+            - {tags: [reads], min_calls: 0, max_calls: 1}
+            - {tools: [ops__inspect], min_calls: 1}
+    cases:
+    - id: D01.1
+      text: Inspect A → first step. Inspect B → second step, because the first is full. A matching list call after that → `STEP_PASSED`.
+    - id: D01.2
+      text: 'Vary the first step’s bounds: optional (0–1), exactly once (1–1), exactly twice (2–2), range (1–3) and open maximum. Compare literal tools, tags and globs. Empty tools without a loop, unknown tag or inverted bounds → invalid policy.'
+  - id: D02
+    title: Count only results that satisfy the evidence clause
+    policy: |
+      rules:
+        ops__apply:
+          requires:
+            - {tool: ops__inspect, min_count: 2}
+            - {tool: ops__inspect, return: {path: "items.*.state", equals: ready}}
+            - {tool: ops__inspect, return: {path: labels, contains: reviewed}}
+            - {tool: ops__inspect, return: {path: owner}}
+            - {tool: ops__inspect, return: {path: "items.*.id"}, arg_to_match_return: id}
+    cases:
+    - id: D02.1
+      text: Vary zero, one and two qualifying reads. Omit a path, change a value, return an empty collection, or supply an unobserved ID → the corresponding clause stays unmet.
+    - id: D02.2
+      text: Supply two successful reads and evidence for every clause → allow. Vary `scope` through execution, ancestors, subtree, stage, cycle and session with matching evidence just inside and outside each boundary.
+  - id: D03
+    title: A loop counts child executions
+    policy: |
+      max_loop_depth: 2
+      patterns:
+        - name: survey
+          steps:
+            - loop: {patterns: [inspect-item], count: satisfied}
+              min_calls: 1
+              max_calls: 3
+            - tools: [ops__summarize]
+        - name: inspect-item
+          steps:
+            - tools: [ops__inspect]
+    cases:
+    - id: D03.1
+      text: Child still running → parent waits. Satisfied child recounted with close → parent may summarize. Unsatisfied child → consumes one start and contributes zero to the minimum.
+    - id: D03.2
+      text: Change count to `any` → an unsatisfied recounted child counts. Compare child continue, close, one or several allowed child names, and optional or unbounded iterations.
+    - id: D03.3
+      text: An unlisted child or ad-hoc plan cannot enter the loop. Extend the nesting to depths 2 and 3 → depth 3 exceeds this policy’s limit.
+  - id: D04
+    title: Choose a stage and the work it allows
+    policy: |
+      patterns:
+        - {name: plan, steps: [{tools: [ops__plan]}]}
+        - {name: work, steps: [{tools: [ops__apply]}]}
+      sessions:
+        default_superflow: campaign
+      superflows:
+        - name: campaign
+          stages:
+            - {name: prepare, patterns: [plan], next: [execute]}
+            - name: execute
+              patterns: [work]
+              adhoc: {allow: true, allowed_tools: [ops__apply], max_steps: 2}
+    cases:
+    - id: D04.1
+      text: 'Defaulted session → first admitted plan pattern starts in prepare. Remove the default → optional flow. Set `require_superflow: true` without a default → `SUPERFLOW_REQUIRED` until declared.'
+    - id: D04.2
+      text: Complete prepare → work can start in execute. Only execute accepts an ad-hoc plan here. Stage and policy-wide limits both apply. Execute has no successor.
+    - id: D04.3
+      text: Put the same pattern in current and next stages → if both fit, `STAGE_AMBIGUOUS` until the caller names one. Try an unreachable stage → refuse.
+  - id: D05
+    title: Does moving to the next stage require completion?
+    policy: |
+      patterns:
+        - {name: inspect, steps: [{tools: [ops__inspect]}]}
+        - {name: apply, steps: [{tools: [ops__apply]}]}
+      superflows:
+        - name: release
+          strict: true
+          stages:
+            - name: review
+              patterns: [inspect]
+              iterations: {min: 2}
+              complete_when:
+                - {tool: ops__inspect, return: {path: ready, equals: true}}
+                - {tool: ops__inspect, return: {path: reviewed, equals: true}}
+              next: [ship]
+            - {name: ship, patterns: [apply]}
+    cases:
+    - id: D05.1
+      text: Strict → ship opens only after two counted iterations **and** both conditions hold. Try below/at count against zero, one and both passing conditions.
+    - id: D05.2
+      text: 'Set `strict: false` → ship may start early. Try removing all completion clauses or giving review two successors. In both modes only a listed successor can open.'
+  - id: D06
+    title: Evidence sets the number of work iterations
+    policy: |
+      patterns:
+        - {name: plan, steps: [{tools: [ops__plan]}]}
+        - {name: work, steps: [{tools: [ops__apply]}]}
+      superflows:
+        - name: batches
+          max_cycles: 2
+          stages:
+            - {name: prepare, patterns: [plan], next: [execute]}
+            - name: execute
+              patterns: [work]
+              iterations: {min: 1, max: 3}
+              min_from: {tools: [ops__plan], path: items, measure: length, scope: cycle, select: latest}
+              count: satisfied
+              rollup: true
+              next: [prepare]
+    cases:
+    - id: D06.1
+      text: Plan returns 0, 2 or 5 items → targets 1, 2 or 3. Missing/unusable items → target 1. Remove `min_from` → fixed target 1.
+    - id: D06.2
+      text: Compare `length` and integer `value`, earliest/latest evidence, and stage/cycle/session scope. Started iterations use the cap. Switch `satisfied` to `any` to count an unsatisfied recount.
+    - id: D06.3
+      text: Return to prepare → a new cycle. Try to start a third → `MAX_CYCLES`. The last recounted execute iteration supplies that cycle’s rollup.
+  - id: D07
+    title: Bootstrap before work and finalize before close
+    policy: |
+      bootstrap:
+        steps:
+          - {tools: [ops__set_scope]}
+          - {tools: [ops__set_budget], min_calls: 0}
+      patterns:
+        - {name: survey, steps: [{tools: [ops__inspect]}]}
+      finalize:
+        steps:
+          - {tools: [ops__report]}
+    cases:
+    - id: D07.1
+      text: Before set_scope → starting work or declaring a valid flow gives `BOOTSTRAP_INCOMPLETE`. After set_scope → bootstrap may close, even if set_budget was skipped.
+    - id: D07.2
+      text: After work → normal close needs finalize to open and report to succeed. Force close before finalize → skipped. Force close during an unmet finalize → abandoned.
+    - id: D07.3
+      text: Compare neither phase, either alone, and both together. Vary required/optional steps, phase-only tools called elsewhere, or a loop/approval block in a phase.
+  - id: D08
+    title: Approval covers the declared calls and their arguments
+    policy: |
+      approvals:
+        change: {max_actions: 2, expires: 300}
+      patterns:
+        - name: change-service
+          steps:
+            - approved_by: change
+              steps:
+                - {tools: [ops__apply]}
+                - {tools: [ops__verify]}
+    cases:
+    - id: D08.1
+      text: Undeclared apply → `NOT_IN_BUNDLE`. Declare apply + verify; pending decision → `BUNDLE_UNAPPROVED`. Denial or host-reported expiry → `APPROVAL_DENIED` on the declared tool.
+    - id: D08.2
+      text: Approve apply for alpha → triggering apply for beta uses frozen alpha. Try verify before apply, an undeclared call, a consumed action and a declaration of three actions.
+    - id: D08.3
+      text: Place the block first, in the middle or last. Compare one step, adjacent steps under one approval, and adjacent steps under different approvals. Step order still applies.
+  - id: D09
+    title: An external verdict must pass before a later call
+    policy: |
+      outbound:
+        allowlist: ["https://checks.example/*"]
+      http_checks:
+        ready:
+          url: https://checks.example/ready
+          expect: {path: verdict, equals: pass}
+      patterns:
+        - name: publish
+          steps:
+            - {tools: [ops__prepare], http_check: ready}
+            - {tools: [ops__publish]}
+    cases:
+    - id: D09.1
+      text: Prepare fails → no check due. Prepare succeeds → check due. Pending, rejecting, failed or unknown verdict → publish held. Passing verdict → publish eligible when all due checks pass.
+    - id: D09.2
+      text: Two successful prepares → both need their own pass. Duplicate report → reject. Put the check on the tool rule, step, or both → same named check on the same call is issued once.
+    - id: D09.3
+      text: Outside the allowlist → policy load error `CHECK_NOT_ALLOWLISTED`. For a rule-level check, vary the gated tool and evidence scope.
+  - id: D10
+    title: Tool classification and overlapping rules
+    policy: |
+      classification:
+        default: gated
+        blocked: [ops__delete]
+        open: [ops__help]
+        logged: [ops__list]
+      rules:
+        "ops__apply*": {max_calls_per_execution: 2}
+        ops__apply: {max_calls_per_session: 3, mutating: true}
+        ops__status: {repeatable: true}
+    cases:
+    - id: D10.1
+      text: Match the same tool in several classes → precedence is blocked, open, logged, default. Match apply against both rules → both caps apply. Cross the execution cap and session cap separately.
+    - id: D10.2
+      text: Successful mutation resets repeat counters for other tools. Repeated polling exempts the polling tool only.
+    - id: D10.3
+      text: For hidden/injected arguments and results, vary required/optional, earliest/latest, strip/alias and model-visible/stored value. See E03 and E04 for the UUID example.
+  - id: D11
+    title: A session transition triggers a linked call
+    policy: |
+      linkages:
+        - name: record-open
+          trigger: open_session
+          when: ok
+          call: {mcp: audit__record}
+          map: {session_id: result.gate_session_id}
+          on_error: warn
+    cases:
+    - id: D11.1
+      text: 'Open succeeds → audit receives the new session ID. Unrelated transition → no delivery. Change to `when: always` → a failed open can trigger delivery with missing result keys omitted.'
+    - id: D11.2
+      text: Compare successful/failed delivery and `warn`/`fail`. The original successful session transition stays committed. Switch to an HTTP target and vary whether its URL is allowlisted.
+  - id: D12
+    title: Find invalid policy before starting an execution
+    policy: |
+      # Intentionally invalid: the rule caps the only tool below the step minimum.
+      patterns:
+        - name: survey
+          steps:
+            - {tools: [ops__inspect], min_calls: 2}
+      rules:
+        ops__inspect: {max_calls_per_execution: 1}
+    cases:
+    - id: D12.1
+      text: This policy → lint error `min-calls-exceeds-rule` at load.
+    - id: D12.2
+      text: Unknown pattern, stage, approval or check reference, malformed approval block, or a loop with tool fields → validation error. Reusing a phase-only tool in a pattern → lint error.
+    - id: D12.3
+      text: Disconnected superflow stage → lint warning. Valid policy with a required call still outstanding → loads successfully, then refuses an early next step at runtime.

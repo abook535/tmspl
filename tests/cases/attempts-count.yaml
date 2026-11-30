@@ -1,0 +1,18 @@
+name: a failed call uses up a limit but does not satisfy a requirement
+covers: [A.3, S03.2]
+policy:
+  classification: {default: gated}
+  patterns:
+    - name: work
+      steps:
+        - {name: look, tools: [ops__get_status], min_calls: 1, max_calls: 2}
+        - {name: act, tools: [ops__restart], max_calls: 1}
+  loop_guard: {max_calls_per_execution: 10, max_repeat_identical: 1}
+session: {pattern: work}
+calls:
+  - {tool: ops__get_status, args: {service: db}, reason: look, fails: down, expect: allow}
+  - {tool: ops__restart, args: {service: db}, reason: act, expect: {refuse: STEP_UNMET}}
+  - {tool: ops__get_status, args: {service: db}, reason: retry, returns: {health: degraded}, expect: allow}
+  - {tool: ops__get_status, args: {service: other}, reason: a third look, expect: {refuse: STEP_EXHAUSTED}}
+  - {tool: ops__restart, args: {service: db}, reason: act, fails: timed out, expect: allow}
+  - {tool: ops__restart, args: {service: db}, reason: try again, expect: {refuse: STEP_EXHAUSTED}}

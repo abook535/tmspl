@@ -1,0 +1,15 @@
+name: the four tool classes, with and without a session
+policy:
+  classification:
+    default: gated
+    open: [ops__ping]
+    logged: [ops__list_alerts]
+    blocked: [ops__delete_volume]
+  patterns:
+    - {name: work, steps: [{tools: [ops__get_status]}]}
+session: {none: true}
+calls:
+  - {tool: ops__ping, args: {}, outside_session: true, returns: {pong: true}, expect: allow, model_sees: {pong: true}}
+  - {tool: ops__list_alerts, args: {area: db}, outside_session: true, returns: [{id: a1}], expect: allow, tool_gets: {area: db}}
+  - {tool: ops__delete_volume, args: {name: v}, outside_session: true, expect: {refuse: TOOL_BLOCKED}}
+  - {tool: ops__get_status, args: {service: db}, outside_session: true, expect: {refuse: NO_EXECUTION}}

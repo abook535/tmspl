@@ -1,0 +1,156 @@
+# stratigate policy for the two live upstreams:
+#   svc8090 = demo-mcp  (groups alpha/beta/charlie, red/green/blue status + fixes)
+#   svc8091 = approval-mcp (request_approval -> check_approval)
+#
+# Shape: discovery is free, status+fix run through a gated look-before-touch
+# pattern (you may only fix a group you actually inspected), and the approval
+# uuid is vaulted — redacted from request_approval and injected into
+# check_approval so the agent never holds it and cannot forge the check.
+
+version: 1
+description: >
+  Demo + approval upstreams. list_groups is a free recorded read;
+  diagnostic_guideline is open; status reads and fixes are gated behind the
+  diagnose-then-fix pattern with a group binding; the approval flow vaults the
+  uuid.
+
+classification:
+  default: gated
+  open:
+    - svc8090__diagnostic_guideline      # pure doc, unrecorded
+  logged:
+    - svc8090__list_groups               # discovery read, recorded, ungated
+  # NOTE: get_*_status are GATED (not logged) on purpose — they must run inside
+  # the execution so their results are remembered and can satisfy the fix
+  # step's binding prerequisite. logged/open tools bypass the gate entirely and
+  # would never satisfy a `requires` clause.
+
+patterns:
+  - name: diagnose-then-fix
+    description: >
+      Inspect a group's status, then optionally fix it. A fix is only allowed
+      for a group whose status you actually read this execution.
+    steps:
+      - name: diagnose
+        tools:
+          - svc8090__get_red_status
+          - svc8090__get_green_status
+          - svc8090__get_blue_status
+        min_calls: 1
+        max_calls: 12
+      - name: fix
+        tools:
+          - svc8090__fix_red
+          - svc8090__fix_green
+          - svc8090__fix_blue
+        min_calls: 0
+        max_calls: 6
+        requires:
+          - tools:
+              - svc8090__get_red_status
+              - svc8090__get_green_status
+              - svc8090__get_blue_status
+            return:
+              path: group
+            arg_to_match_return: group
+            note: only fix a group you inspected this execution
+
+  - name: diagnose-only
+    description: >
+      Inspect status and change nothing. No fix tool is part of this pattern,
+      so any fix attempted here is refused, approved or not.
+    steps:
+      - name: diagnose
+        tools:
+          - svc8090__get_red_status
+          - svc8090__get_green_status
+          - svc8090__get_blue_status
+        min_calls: 1
+        max_calls: 12
+
+  - name: approval-flow
+    description: >
+      Request an approval, then check it. The uuid is managed by the gateway —
+      you never see it or pass it.
+    steps:
+      - name: request
+        tools: [svc8091__request_approval]
+        min_calls: 1
+        max_calls: 3
+      - name: check
+        tools: [svc8091__check_approval]
+        min_calls: 0
+        max_calls: 5
+
+rules:
+  # No fix may run unless this session holds an APPROVED approval. The check
+  # is session-scoped, so the approval can be obtained in a separate execution
+  # (the approval-flow pattern) and still gate fixes done later.
+  svc8090__fix_*:
+    requires:
+      - tools: [svc8091__check_approval]
+        return:
+          path: approved
+          equals: true
+        scope: session
+        note: a fix requires an approved approval obtained this session
+
+  # A fix must follow the status read of ITS OWN color, for the same group,
+  # in this execution. The diagnose-then-fix pattern lets any fix follow any
+  # read; these rules are what stop "diagnosed blue, fixed green". Being rules
+  # on the tools, they hold in every execution, including an ad-hoc plan.
+  svc8090__fix_red:
+    requires:
+      - tools: [svc8090__get_red_status]
+        return:
+          path: group
+        arg_to_match_return: group
+        note: fix_red needs get_red_status for that group first
+  svc8090__fix_green:
+    requires:
+      - tools: [svc8090__get_green_status]
+        return:
+          path: group
+        arg_to_match_return: group
+        note: fix_green needs get_green_status for that group first
+  svc8090__fix_blue:
+    requires:
+      - tools: [svc8090__get_blue_status]
+        return:
+          path: group
+        arg_to_match_return: group
+        note: fix_blue needs get_blue_status for that group first
+
+  svc8091__request_approval:
+    # Each call opens a new approval request. check_approval is given the
+    # LATEST request's uuid (see inject_args below).
+    redact_result: ["uuid"]        # the agent never sees the approval uuid
+  svc8091__check_approval:
+    # POLL: the approval flips false->true out of band, so re-checking must not
+    # be refused as an identical repeat (which would echo the stale "false").
+    repeatable: true
+    redact_result: ["uuid"]      # the check echoes the uuid back; hide it here too
+    inject_args:
+      uuid:                        # hidden from the schema; filled from the vault
+        tools: [svc8091__request_approval]
+        path: uuid
+        select: latest
+        required: true
+
+loop_guard:
+  max_calls_per_execution: 40
+  max_repeat_identical: 1
+
+# The native `wait` tool: park briefly while a human flips an approval file
+# instead of busy-polling check_approval. Set comfortably below your MCP
+# client's request timeout.
+wait:
+  enabled: true
+  max_seconds: 50
+
+adhoc_plans:
+  enabled: true
+  allowed_tools: ["svc8090__*", "svc8091__*"]
+  max_steps: 12
+
+max_executions_per_session: null

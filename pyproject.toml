@@ -1,0 +1,28 @@
+# Working space for the extracted policy DSL (see notes/STATUS.md).
+# Working name: TMSPL (tool-mylin-sequence-policy-language). Not the final public name.
+[project]
+name = "tmspl"
+version = "0.0.0"
+requires-python = ">=3.10"
+dependencies = [
+    "pydantic>=2",
+    "pyyaml>=6",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "pytest-asyncio>=0.24",
+]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tmspl"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"

@@ -1,0 +1,376 @@
+# ============================================================================
+# stratigate POLICY SAMPLER — every DSL construct, in one valid, lint-clean file
+# ============================================================================
+# This is a teaching file: it uses ONE fictional upstream `ops` (plus `audit`
+# and `obs` as linkage targets) to demonstrate every feature the policy DSL
+# supports. It loads and lints clean — copy fragments from here, don't ship it
+# whole.
+#
+# FEATURE CHECKLIST (every one appears below):
+#   [x] version / description
+#   [x] tags                    — reusable named tool-pattern sets
+#   [x] classification          — default / open / logged / blocked / hide_blocked
+#   [x] patterns / steps        — tools, tags, min_calls, max_calls
+#   [x] requires (3 shapes)     — tool-called / returned value (equals|contains|exists) / argument match
+#   [x] requires scope          — execution | session
+#   [x] requires via tags       — clause referencing a tag instead of tools
+#   [x] rules                   — per-tool (fnmatch key) global constraints
+#   [x]   max_calls_per_execution / max_calls_per_session
+#   [x]   mutating / repeatable
+#   [x]   redact_result         — strip form AND alias (stand-in token) form
+#   [x]   hide_params
+#   [x]   inject_args           — with match_arg/match_path AND without; scope/select/required
+#   [x] loop_guard
+#   [x] adhoc_plans
+#   [x] approvals               — max_actions / expires / description; a block of steps
+#   [x] wait                    — enabled / max_seconds / default_seconds
+#   [x] linkages                — mcp AND http; map sources args/result/const/whole; when; on_error
+#   [x] max_executions_per_session
+#
+# NOT shown as live keys (they need sibling files), but documented here:
+#   includes: ["policy.d/*.yaml"]   — a file may pull in others; lists CONCAT,
+#                                     mappings merge key-by-key, scalar conflicts
+#                                     are errors. STRATIGATE_POLICY may also point
+#                                     at a DIRECTORY (every *.yaml/.yml/.json in
+#                                     it is merged in filename order).
+#
+# Conventions: tool names are CANONICAL "{upstream}__{tool}" (double
+# underscore). ANY tool-name entry may be an fnmatch pattern ("ops__fix_*").
+# Classification precedence is blocked > open > logged > default.
+# ============================================================================
+
+version: 1
+description: >
+  Sampler policy exercising every stratigate DSL construct against a single
+  `ops` upstream. Investigation is cheap, remediation is evidence-gated,
+  destruction is impossible, secrets are vaulted, and control transitions are
+  mirrored to external systems via linkages.
+
+# ----------------------------------------------------------------------------
+# TAGS — reusable named sets of tool patterns. A step or a requires-clause may
+# reference a tag instead of repeating the tool list; tags are expanded into
+# `tools` at load time.
+# ----------------------------------------------------------------------------
+tags:
+  triage_reads: [ops__get_status, ops__list_alerts, ops__read_logs]
+  remediations: [ops__scale_service, ops__rollback, ops__drain_node]
+
+# ----------------------------------------------------------------------------
+# CLASSIFICATION — how each upstream tool is fronted.
+#   gated   — callable only inside an active execution, at a legal step, with
+#             execution_id + reason; recorded in the ledger. (the default)
+#   logged  — pass-through, but recorded.
+#   open    — pass-through, unrecorded.
+#   blocked — never callable; advertised + refused + ledgered (provenance),
+#             or hidden entirely when hide_blocked is true.
+# ----------------------------------------------------------------------------
+classification:
+  default: gated
+  open:    ["ops__ping"]
+  logged:  ["ops__get_docs*"]              # fnmatch
+  blocked: ["ops__delete_*", "ops__drop_*"]
+  hide_blocked: false                       # advertise blocked tools (refuse on call)
+
+# ----------------------------------------------------------------------------
+# PATTERNS — named, ORDERED tool-call shapes. Steps unlock left-to-right: a step
+# opens the next once it has min_calls successful calls; within a step the listed
+# tools may be called in any order, up to max_calls.
+# ----------------------------------------------------------------------------
+patterns:
+
+  # (1) Simplest shape: one step, several tools (via a tag + an explicit tool),
+  #     a floor and a ceiling.
+  - name: read-only-survey
+    description: Pure investigation, no side effects.
+    steps:
+      - name: survey
+        tags: [triage_reads]                # expands to the 3 triage tools …
+        tools: [ops__list_services]         # … plus this one
+        min_calls: 1
+        max_calls: 20
+
+  # (2) requires: VALUE gate (return.equals) + ARGUMENT MATCH + a final verify step.
+  - name: diagnose-then-remediate
+    description: Look before you touch; only restart what you inspected.
+    steps:
+      - name: triage
+        tags: [triage_reads]
+        min_calls: 1
+        max_calls: 8
+      - name: remediate
+        tools: [ops__restart_service]
+        min_calls: 0                         # remediation is optional …
+        max_calls: 1                         # … but at most one restart
+        requires:
+          - tools: [ops__get_status]         # VALUE gate: some earlier get_status
+            return:
+              path: health                     # result this execution must have
+              equals: degraded                 # reported health == degraded
+            note: "no restart without observed degradation"
+          - tools: [ops__get_status]         # ARGUMENT MATCH: the restart's own
+            return:
+              path: service                    # `service` argument must equal a
+            arg_to_match_return: service       # service a get_status returned
+            note: "only restart what you inspected"
+      - name: verify
+        tools: [ops__get_status]
+        min_calls: 1                         # always confirm the state you left
+
+  # (3) min_calls encodes optionality: required checkpoint (1), optional
+  #     remediate (0), optional close (0). Steps advance forward only.
+  - name: gather-checkpoint-remediate-close
+    description: Gather evidence, record a required checkpoint, optionally act.
+    steps:
+      - name: gather
+        tags: [triage_reads]
+        min_calls: 1
+      - name: checkpoint
+        tools: [ops__open_change]
+        min_calls: 1
+        max_calls: 1
+      - name: remediate
+        tags: [remediations]
+        min_calls: 0
+      - name: close
+        tools: [ops__close_change]
+        min_calls: 0
+        max_calls: 1
+
+  # (4) Sticky ticket + SESSION-scoped approval: the fix opens only once the
+  #     ticket is approved, and the approval can have been granted in an
+  #     EARLIER execution (scope: session).
+  - name: diagnose-approve-fix
+    description: Diagnose, open a session-singleton ticket, fix only when approved.
+    steps:
+      - name: diagnose
+        tools: [ops__get_status, ops__read_logs]
+        min_calls: 1
+      - name: ticket
+        tools: [ops__open_change_ticket]
+        min_calls: 1
+        max_calls: 1
+      - name: check
+        tools: [ops__check_ticket]
+        min_calls: 1
+      - name: fix
+        tools: [ops__rollback]
+        min_calls: 0
+        requires:
+          - tools: [ops__check_ticket]
+            return:
+              path: status
+              equals: approved
+            scope: session                   # approved anywhere this session
+
+  # (5) The remaining requires shapes: a TAG-referencing tool-called gate with
+  #     min_count > 1, a `contains` value gate, and a bare-path EXISTENCE gate.
+  - name: corroborate-then-record
+    description: Require corroboration before recording a change.
+    steps:
+      - name: gather
+        tags: [triage_reads]
+        min_calls: 2                         # at least two reads
+        max_calls: 12
+      - name: record
+        tools: [ops__open_change]
+        min_calls: 1
+        max_calls: 1
+        requires:
+          - tags: [triage_reads]             # TOOL-CALLED gate, via a tag
+            min_count: 2                      # ≥ 2 prior triage calls
+            note: "corroborate across at least two reads"
+          - tools: [ops__list_alerts]        # VALUE gate with `contains`
+            return:
+              path: "*.severity"               # "*" fans out over the list
+              contains: high
+          - tools: [ops__get_status]         # EXISTENCE gate: path present, any value
+            return:
+              path: health
+
+  # APPROVAL BLOCK — the steps inside `approved_by` are bundled: the model
+  # declares their calls and arguments (declare_actions), the host is handed
+  # the approval request, and once approved only the declared calls run, with
+  # the frozen arguments. `approval: <name>` on one step does the same for it.
+  - name: diagnose-declare-fix
+    description: Diagnose freely; declare the fixes; run them once approved.
+    steps:
+      - name: diagnose
+        tools: [ops__get_status, ops__read_logs]
+      - approved_by: change-approval
+        steps:
+          - name: fix
+            tools: [ops__fix_red, ops__fix_green]
+            max_calls: 4
+      - name: note
+        tools: [ops__update_incident]
+        min_calls: 0
+
+# ----------------------------------------------------------------------------
+# RULES — global per-tool constraints (fnmatch keys), enforced in EVERY pattern
+# and ad-hoc plan, on top of whatever the pattern says.
+# ----------------------------------------------------------------------------
+rules:
+
+  # Caps + mutating + a global requires (applies even inside an ad-hoc plan).
+  ops__restart_service:
+    max_calls_per_session: 3                 # hard provenance-backed ceiling
+    mutating: true                           # success resets identical-repeat counters
+    requires:
+      - tools: [ops__get_status]
+        return:
+          path: health
+          equals: degraded
+
+  # Per-EXECUTION cap (distinct from per-session).
+  ops__read_logs:
+    max_calls_per_execution: 8               # no unbounded log-spelunking
+
+  # THE VAULT, strip form: the approval id never reaches the LLM.
+  ops__request_approval:
+    redact_result: ["approval_id"]
+
+  # THE VAULT, injection + repeatable poll. The id is hidden from the schema and
+  # resolved server-side, correlated by ticket; re-checking is not a repeat.
+  ops__check_approval:
+    repeatable: true                         # poll: verdict changes out of band
+    redact_result: ["approval_id"]   # the check may echo the id back; hide it here too
+    inject_args:
+      approval_id:
+        tools: [ops__request_approval]       # producing tool(s)
+        path: approval_id                    # where the value lives in their result
+        match_arg: ticket                    # this call's `ticket` selects …
+        match_path: ticket                   # … the stored approval with that ticket
+        scope: session                       # search the whole session
+        select: latest                       # among ties, take the newest
+        required: true                       # unresolvable => refuse the call
+
+  # strip form: the ticket id is kept out of what the LLM sees.
+  ops__open_change_ticket:
+    redact_result: ["ticket_id"]             # the LLM never holds the ticket id
+
+  # inject_args WITHOUT match (just latest) + repeatable.
+  ops__check_ticket:
+    repeatable: true
+    redact_result: ["ticket_id"]   # the check may echo the id back; hide it here too
+    inject_args:
+      ticket_id:
+        tools: [ops__open_change_ticket]
+        path: ticket_id
+        scope: session
+        select: latest                       # only one sticky ticket, so stable
+
+  # THE VAULT, alias form + hide_params. The real sys_id is replaced by a stable
+  # stand-in token the LLM CAN hold and pass on (auto de-tokenized upstream); an
+  # internal trace arg is removed from the advertised schema entirely.
+  # (A consuming tool like ops__update_incident needs NO rule — when the LLM
+  #  passes the "snow-..." token as any arg, stratigate maps it back upstream.)
+  ops__create_incident:
+    redact_result:
+      - path: sys_id
+        alias: snow                          # LLM sees e.g. "snow-3f9a2b1c"
+    hide_params: ["internal_trace_id"]
+
+# ----------------------------------------------------------------------------
+# LOOP_GUARD — anti-doom-loop limits, enforced on every execution.
+# ----------------------------------------------------------------------------
+loop_guard:
+  max_calls_per_execution: 40                # successful-call budget; exhausted -> recount
+  max_repeat_identical: 1                    # identical (tool,args) repeats allowed
+
+# ----------------------------------------------------------------------------
+# ADHOC_PLANS — constraints on patterns the LLM builds on the fly via submit_plan.
+# ----------------------------------------------------------------------------
+adhoc_plans:
+  enabled: true
+  allowed_tools: ["ops__*"]                  # null => any non-blocked gated tool
+  max_steps: 8
+
+# ----------------------------------------------------------------------------
+# APPROVALS — each is defined here once, by name, and named in a pattern on a
+# step (`approval: <name>`) or a block of steps (`approved_by: <name>`); see
+# the diagnose-declare-fix pattern. TMSPL asks nobody anything and keeps no
+# clock: it hands the host the request, and the host reports the decision
+# (gate.report_approval). A request that lapses is reported as denied.
+approvals:
+  change-approval:
+    max_actions: 4                     # the most calls one declaration may hold
+    expires: 3600                      # seconds; handed to the host with the request
+    description: A change to a production service.   # shown to the approver
+
+# ----------------------------------------------------------------------------
+# WAIT — the native `wait` tool: park server-side for up to max_seconds while an
+# out-of-band approval is granted, instead of busy-polling. Disabled by default.
+# ----------------------------------------------------------------------------
+wait:
+  enabled: true
+  max_seconds: 50                            # ceiling per wait call (below client timeout)
+  default_seconds: 30                        # used when the caller requests none
+
+# ----------------------------------------------------------------------------
+# LINKAGES — fire a SUBSEQUENT call off a control-plane transition. `map` is the
+# key transform: linked_arg <- args.<path> | result.<path> | const:<v> | args | result.
+# (The key is `trigger:`, not `on:`: a bare `on:` parses as boolean true in
+# YAML 1.1.)
+# ----------------------------------------------------------------------------
+linkages:
+
+  # MCP target, KEY SWAP (result.gate_session_id -> external_id), HARD (on_error: fail).
+  - name: mirror-open-to-audit
+    trigger: open_session
+    call:
+      mcp: "audit__open_record"              # canonical {upstream}__{tool}
+    map:
+      external_id: result.gate_session_id
+      goal:        args.goal
+      reason:      args.reason
+    when: ok
+    on_error: fail
+
+  # HTTP target, URL templating + headers, a const source, fires even on failure.
+  - name: mirror-recount-to-collector
+    trigger: recount
+    call:
+      http:
+        method: POST
+        url: "https://obs.internal/api/v1/iterations/{external_id}"
+        headers: { X-Source: "stratigate" }  # not for secrets: the host adds
+                                             # its own credentials
+        send: json                           # json (body) | query (params)
+        timeout: 8
+    map:
+      external_id: args.execution_id         # also fills {external_id} in the url
+      outcome:     args.decision
+      note:        args.summary
+      source:      const:stratigate
+    when: always
+    on_error: warn
+
+  # WHOLE-NAMESPACE map: forward the entire args dict under one key.
+  - name: mirror-close-to-audit
+    trigger: close_session
+    call:
+      mcp: "audit__close_record"
+    map:
+      payload: args                          # the whole inbound args object
+    on_error: warn
+    note: best-effort close mirror
+
+  # Another transition + arg-to-arg remap, default when/on_error.
+  - name: mirror-execute-to-audit
+    trigger: execute_pattern
+    call:
+      mcp: "audit__iteration_started"
+    map:
+      pattern_name: args.pattern
+      intent:       args.intent
+
+# ----------------------------------------------------------------------------
+# MAX_EXECUTIONS_PER_SESSION — cap strategy-loop iterations per session.
+# null = unlimited (a number, e.g. 25, would hard-cap them).
+# ----------------------------------------------------------------------------
+# Addresses an HTTP linkage may call. A linkage whose
+# address is not matched here is never sent; it is recorded as failed.
+outbound:
+  allowlist: ["https://obs.internal/*"]
+
+max_executions_per_session: null

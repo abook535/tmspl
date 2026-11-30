@@ -1,0 +1,19 @@
+# Finite inputs for counting call decisions in examples/policy.yaml.
+# group: 3 represents three distinct values (1, 2, 3) wherever group is used.
+# Each result listed is one possible successful result of an admitted call.
+svc8090__diagnostic_guideline: {}
+svc8090__list_groups: {}
+svc8090__get_red_status: &read
+  arguments: {group: 3}
+  echo: [group]
+  outcomes: [succeeded, failed]
+svc8090__get_green_status: *read
+svc8090__get_blue_status: *read
+svc8090__fix_red: &fix
+  arguments: {group: 3}
+svc8090__fix_green: *fix
+svc8090__fix_blue: *fix
+svc8091__request_approval:
+  results: [{uuid: 1, approved: false}]
+svc8091__check_approval:
+  results: [{approved: false}, {approved: true}]
