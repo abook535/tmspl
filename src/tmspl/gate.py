@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
@@ -61,6 +62,10 @@ class _Unchecked:
 
 UNCHECKED = _Unchecked()
 _MISSING = object()
+
+# Standard library logging, under the name "tmspl.gate". Nothing is printed
+# unless the host configures logging; set the level to DEBUG to see these.
+log = logging.getLogger(__name__)
 
 
 def _broken(code: str, exc: BaseException, call: str) -> Reply:
@@ -245,18 +250,16 @@ class GateFactory:
     KINDS = ("agent", "proxy", "mcp")
 
     def __init__(self):
-        print("GateFactory init debug")
         self._seeded = False
         self.kind: str | None = None
         self.adapters = Adapters()
+        log.debug("GateFactory created, not yet seeded")
 
     def seed_factory(self, kind: str, adapters: Adapters | None = None) -> None:
         """Set what every gate from this factory shares. Once only. The
         memory is checked against the contract here, so a wrong one
         stops the factory rather than its first gate. Every gate built gets
         the SAME adapters; the ids must stay unique across all of them."""
-        print(f"{kind} seed_factory debug")
-        print(f"adapters count: {adapters}")
         if self._seeded:
             raise HostError("GateFactory is already seeded; seed_factory is "
                             "called once")
@@ -273,6 +276,12 @@ class GateFactory:
         self.kind = kind
         self.adapters = adapters
         self._seeded = True
+        log.debug("GateFactory seeded: kind=%s memory=%s clock=%s ids=%s",
+                  kind,
+                  type(adapters.memory).__name__ if adapters.memory is not None
+                  else "default",
+                  "host" if adapters.clock is not None else "default",
+                  "host" if adapters.ids is not None else "default")
 
     def render_gate(self, policy: Policy, *, tools: Any = _MISSING,
                     strict_tools: bool = False,
@@ -283,7 +292,9 @@ class GateFactory:
             raise HostError("GateFactory must be seeded (seed_factory) before "
                             "render_gate")
         a = self.adapters
-        print("rendering gate debug")
+        log.debug("GateFactory rendering a gate: kind=%s strict_tools=%s "
+                  "delivers_linkages=%s", self.kind, strict_tools,
+                  delivers_linkages)
         return Gate(policy, a.memory, tools=tools, clock=a.clock,
                     ids=a.ids,
                     strict_tools=strict_tools,
@@ -316,7 +327,6 @@ class Gate:
         `strict_tools=True` refuses to build the gate when a tool name the
         policy uses definitely does not exist. Meant for tests and CI; in
         service a gate should start and report (`operator.tool_report`)."""
-        print("Gate init debug")
         if tools is _MISSING:
             raise HostError(
                 "Gate needs to be told the host's tools: pass tools=[...] "
@@ -346,6 +356,10 @@ class Gate:
                     "strict_tools: the policy names tools this host does not "
                     f"have. Not registered: {report['missing']}. Under a "
                     f"prefix nothing is registered for: {report['no_source']}")
+        log.debug("Gate built: policy_version=%s tools=%s strict_tools=%s "
+                  "delivers_linkages=%s", self.engine.policy_version_id,
+                  "UNCHECKED" if registered is None else len(registered),
+                  strict_tools, delivers_linkages)
 
     # ---- the policy, as the model is to be told of it -----------------------
 
