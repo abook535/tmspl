@@ -76,11 +76,11 @@ patterns:
       - {name: look, tools: [t__look], max_calls: 1}
       - name: act
         tools: [t__act, t__other]
-        requires: [{tools: [t__look], return: {path: id}, arg_to_match_return: id}]
+        requires: [{required_call: t__look, arg_binding: [{required_call_result_path: id, gated_call_arg: id}]}]
 rules:
   t__act:
     max_calls_per_execution: 1
-    requires: [{tools: [t__look], return: {path: kind, equals: safe}}]
+    requires: [{required_call: t__look, result_checks: [{required_call_result_path: kind, equals: safe}]}]
   t__other: {max_calls_per_session: 1}
 loop_guard: {max_calls_per_execution: 4, max_repeat_identical: 5}
 """
@@ -203,7 +203,7 @@ patterns:
       - {name: use, tools: [t__use], max_calls: 5}
 rules:
   t__list:
-    redact_result: [{path: items.id, alias: item}]
+    redact_result: [{path: items.id, alias: item, redeem_at: [t__use.id]}]
 """
 
 
@@ -215,7 +215,8 @@ async def test_an_alias_on_a_list_of_records_can_be_turned_back(memory):
     listed = await _ok(gate, ctx, "t__list", RECORDS)
     tokens = [item["id"] for item in listed.result["items"]]
     assert all(t.startswith("item-") for t in tokens)
-    assert "a1" not in json.dumps(listed.result)
+    # (not "a1 is nowhere in the text": a token's random part may hold it)
+    assert not {"a1", "b2"} & set(tokens)
 
     for token, real in zip(tokens, ["a1", "b2"]):
         begun = gate.begin_call("t__use", {"id": token}, ctx)
@@ -230,7 +231,8 @@ def test_json_policy_text_means_what_the_same_json_file_means(tmp_path):
         "classification": {"default": "gated"},
         "patterns": [{"name": "p", "steps": [{"name": "s", "tools": ["t__a"]}]}],
         "rules": {"t__a": {"requires": [
-            {"tools": ["t__a"], "return": {"path": "n", "equals": 1000.0}}]}},
+            {"required_call": "t__a", "result_checks": [
+                {"required_call_result_path": "n", "equals": 1000.0}]}]}},
     }).replace("1000.0", "1e3")
     assert "1e3" in text
     from_text, _ = parse_policy_text(text)
@@ -238,7 +240,8 @@ def test_json_policy_text_means_what_the_same_json_file_means(tmp_path):
     file.write_text(text)
     from_file = load_policy(file)
     clause = from_text.rules["t__a"].requires[0]
-    assert clause.equals == 1000.0 and not isinstance(clause.equals, str)
+    [line] = clause.result_checks
+    assert line.equals == 1000.0 and not isinstance(line.equals, str)
     assert from_text.model_dump() == from_file.model_dump()
 
 

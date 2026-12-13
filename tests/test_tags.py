@@ -1,6 +1,7 @@
 """Tag definitions (Policy.tags) and tag references in steps / requires /
-ad-hoc plans. Tags are reusable named sets of tool patterns; references are
-expanded INTO `tools` at load time, so everything downstream is unchanged."""
+ad-hoc plans. Tags are reusable named sets of tool patterns. A tag is
+referred to in ONE way, `tag:<name>` written where a tool name goes, and is
+expanded in place at load time, so everything downstream is unchanged."""
 
 import pytest
 import yaml
@@ -23,16 +24,15 @@ patterns:
   - name: diagnose-then-fix
     steps:
       - name: diagnose
-        tags: [diagnostics]
+        tools: ["tag:diagnostics"]
         min_calls: 1
       - name: fix
-        tags: [fixes]
+        tools: ["tag:fixes"]
         min_calls: 0
         requires:
-          - tags: [diagnostics]
-            return:
-              path: group
-            arg_to_match_return: group
+          - required_call: "tag:diagnostics"
+            arg_binding:
+              - {required_call_result_path: group, gated_call_arg: group}
 """
 
 
@@ -41,16 +41,26 @@ def test_tags_expand_into_step_tools():
     diagnose, fix = pol.pattern("diagnose-then-fix").steps
     assert diagnose.tools == [
         "svc__get_red_status", "svc__get_green_status", "svc__get_blue_status"]
-    assert diagnose.tags == ["diagnostics"]          # original ref kept for display
     assert diagnose.matches("svc__get_blue_status")  # behaves like an explicit list
     assert fix.tools == ["svc__fix_red", "svc__fix_green", "svc__fix_blue"]
+
+
+def test_what_is_shown_still_names_the_tag():
+    """The tools are expanded in place; the tag a step or a clause was
+    written with is kept for display."""
+    pol = _policy(TAGGED)
+    rendered = pol.pattern("diagnose-then-fix").render()
+    assert rendered["steps"][0]["tags"] == ["diagnostics"]
+    fix = pol.pattern("diagnose-then-fix").steps[1]
+    assert fix.tag_refs == ["fixes"] and fix.requires[0].tag_refs == ["diagnostics"]
+    assert "tags" not in fix.model_dump()           # not part of the policy
 
 
 def test_tags_expand_inside_requires():
     pol = _policy(TAGGED)
     fix = pol.pattern("diagnose-then-fix").steps[1]
     clause = fix.requires[0]
-    assert clause.tools == [
+    assert clause.required_calls == [
         "svc__get_red_status", "svc__get_green_status", "svc__get_blue_status"]
 
 
@@ -63,18 +73,31 @@ patterns:
   - name: p
     steps:
       - name: s
-        tools: [svc__get_status, svc__read_logs]
-        tags: [reads]
+        tools: [svc__get_status, svc__read_logs, "tag:reads"]
 """)
     step = pol.pattern("p").steps[0]
-    # explicit first, then tag members, get_status not duplicated
+    # in the order written, the tag in place, get_status not duplicated
     assert step.tools == ["svc__get_status", "svc__read_logs", "svc__list_alerts"]
 
 
-def test_render_surfaces_the_tag_name():
-    pol = _policy(TAGGED)
-    rendered = pol.pattern("diagnose-then-fix").render()
-    assert rendered["steps"][0]["tags"] == ["diagnostics"]
+@pytest.mark.parametrize("where, text", [
+    ("a step", "{name: s, tags: [reads]}"),
+    ("a step that also lists tools", "{name: s, tools: [svc__x], tags: [reads]}"),
+    ("a clause", "{name: s, tools: [svc__x], requires: [{tags: [reads]}]}"),
+])
+def test_the_separate_tags_key_is_refused_with_what_to_write(where, text):
+    with pytest.raises(Exception) as exc:
+        _policy("""
+version: 1
+tags:
+  reads: [svc__get_status]
+patterns:
+  - name: p
+    steps:
+      - %s
+""" % text)
+    assert "separate 'tags' key is gone" in str(exc.value)
+    assert "tag:<name>" in str(exc.value)
 
 
 def test_unknown_tag_reference_rejected():
@@ -84,7 +107,7 @@ version: 1
 patterns:
   - name: p
     steps:
-      - {name: s, tags: [nope]}
+      - {name: s, tools: ["tag:nope"]}
 """)
     assert "nope" in str(exc.value)
 
@@ -103,7 +126,7 @@ patterns:
     assert "empty" in str(exc.value)
 
 
-def test_step_needs_tools_or_tags():
+def test_step_needs_tools():
     with pytest.raises(Exception):
         _policy("""
 version: 1
@@ -129,15 +152,22 @@ adhoc_plans:
 
 def test_adhoc_plan_can_reference_tags():
     pol = _policy(ADHOC)
-    pattern = pol.validate_plan([{"name": "s", "tags": ["reads"], "min_calls": 1}])
+    pattern = pol.validate_plan([{"name": "s", "tools": ["tag:reads"], "min_calls": 1}])
     assert pattern.steps[0].tools == ["toy__get_status", "toy__list_alerts"]
 
 
 def test_adhoc_plan_unknown_tag_rejected():
     pol = _policy(ADHOC)
     with pytest.raises(PolicyError) as exc:
-        pol.validate_plan([{"name": "s", "tags": ["missing"]}])
+        pol.validate_plan([{"name": "s", "tools": ["tag:missing"]}])
     assert "missing" in str(exc.value)
+
+
+def test_adhoc_plan_is_told_how_to_write_a_tag():
+    pol = _policy(ADHOC)
+    with pytest.raises(PolicyError) as exc:
+        pol.validate_plan([{"name": "s", "tags": ["reads"]}])
+    assert "tag:<name>" in str(exc.value)
 
 
 # --------------------------------------------------------------------------- #

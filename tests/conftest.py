@@ -41,10 +41,10 @@ patterns:
         min_calls: 0
         max_calls: 1
         requires:
-          - tools: [toy__get_status]
-            return:
-              path: health
-              equals: degraded
+          - required_call: toy__get_status
+            result_checks:
+              - {required_call_result_path: health, equals: degraded}
+            since: ever
       - name: verify
         tools: [toy__get_status]
         min_calls: 1
@@ -55,8 +55,8 @@ patterns:
       - name: check
         tools: [toy__get_status]
         requires:
-          - {tools: [toy__list_alerts], return: {path: "*.severity", equals: high}}
-          - {tools: [toy__list_alerts], return: {path: "0.service", contains: d}}
+          - {required_call: toy__list_alerts, result_checks: [{required_call_result_path: '*.severity', equals: high}]}
+          - {required_call: toy__list_alerts, result_checks: [{required_call_result_path: 0.service, has_text: d}]}
   - name: scan-then-check-critical
     description: clause forms - a value the alerts never show
     steps:
@@ -64,23 +64,22 @@ patterns:
       - name: check
         tools: [toy__get_status]
         requires:
-          - {tools: [toy__list_alerts], return: {path: "*.severity", equals: critical}}
+          - {required_call: toy__list_alerts, result_checks: [{required_call_result_path: '*.severity', equals: critical}]}
   - name: gather-twice
     description: clause forms - min_count
     steps:
       - {name: gather, tools: [toy__get_status], max_calls: 5}
       - name: act
         tools: [toy__list_alerts]
-        requires: [{tools: [toy__get_status], min_count: 2}]
+        requires: [{required_call: toy__get_status, min_count: 2}]
 rules:
   toy__restart_service:
     max_calls_per_session: 2
     mutating: true
     requires:
-      - tools: [toy__get_status]
-        return:
-          path: service
-        arg_to_match_return: service
+      - required_call: toy__get_status
+        arg_binding:
+          - {required_call_result_path: service, gated_call_arg: service}
   toy__request_approval:
     redact_result: ["approval_id"]
   toy__check_approval:
@@ -97,6 +96,7 @@ rules:
     redact_result:
       - path: secret           # replace the real secret with a stand-in token
         alias: snow
+        redeem_at: [toy__use_token.secret]
 loop_guard:
   max_calls_per_execution: 12
   max_repeat_identical: 1

@@ -1,8 +1,8 @@
-# Working space for the extracted policy DSL (see notes/STATUS.md).
+# The policy DSL taken out of Stratigate's gateway, and the engine that enforces it.
 # Working name: TMSPL (tool-mylin-sequence-policy-language). Not the final public name.
 [project]
 name = "tmspl"
-version = "0.0.0"
+version = "0.1.0"
 requires-python = ">=3.10"
 dependencies = [
     "pydantic>=2",

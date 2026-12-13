@@ -1,4 +1,4 @@
-"""Grammar guard for the policy DSL (dev-notes/0001, D2 open item 4).
+"""Grammar guard for the policy DSL.
 
 The DSL's shape is a contract with customers who author policies we do not
 control, so changing it must be a deliberate act rather than a side effect.
@@ -71,7 +71,7 @@ def write_golden(schema_version: int = SCHEMA_VERSION) -> Path:
         {"schema_version": schema_version,
          "note": "Golden snapshot of the policy DSL grammar. Regenerate with "
                  "`uv run python tests/schema_guard.py --write` ONLY after an "
-                 "intended change — see dev-notes/0001.",
+                 "intended change.",
          "json_schema": current_json_schema()},
         indent=2, sort_keys=True) + "\n")
     return path

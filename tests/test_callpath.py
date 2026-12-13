@@ -1,7 +1,7 @@
 """What callpath.run_call itself guarantees, checked on the plain host.
 
 These are the points where Stratigate's two routes differ or where a host
-could easily get the sequence wrong (notes/GATEWAY-CALL-ROUTES.md).
+could easily get the sequence wrong.
 """
 
 import pytest

@@ -164,7 +164,7 @@ patterns:
 rules:
   ops__apply:
     requires:
-      - {tools: [ops__help, ops__list, ops__inspect], return: {path: group}, arg_to_match_return: group}
+      - {required_calls: [ops__help, ops__list, ops__inspect], arg_binding: [{required_call_result_path: group, gated_call_arg: group}]}
 """
 
 

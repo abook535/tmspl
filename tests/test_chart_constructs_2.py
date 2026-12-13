@@ -89,7 +89,7 @@ async def test_a_finalize_of_optional_steps_must_still_be_opened():
 
 @pytest.mark.covers("D07.3")
 async def test_a_phase_s_tools_are_refused_everywhere_else():
-    bench = Bench(BOOTSTRAP + SURVEY + FINALIZE)
+    bench = Bench("adhoc_plans: {enabled: true}\n" + BOOTSTRAP + SURVEY + FINALIZE)
     boot = boot_id(bench)
     await bench.refused(boot, "ops__report", "FINALIZE_ONLY")          # finalize's, in bootstrap
     await bench.call(boot, "ops__set_scope")
@@ -162,7 +162,8 @@ async def test_a_block_needs_declaring_and_holds_everything_until_decided():
     assert reply.ok
     [request] = reply.due
     assert (request.kind, request.arguments["expires"]) == ("approval", 300)
-    assert request.arguments["actions"] == [APPLY_ALPHA, VERIFY]
+    assert [{"tool": a["tool"], "args": a["args"]}
+            for a in request.arguments["actions"]] == [APPLY_ALPHA, VERIFY]
     # the decision is pending: the declared call the pattern is waiting for is held
     await bench.refused(eid, "ops__apply", "BUNDLE_UNAPPROVED", group="alpha")
     assert declare(bench, eid, [APPLY_ALPHA]).code == "BUNDLE_UNAPPROVED"
@@ -285,7 +286,7 @@ async def test_adjacent_steps_under_different_approvals_are_declared_apart():
 
 D09 = """
 outbound:
-  allowlist: ["https://checks.example/*"]
+  allowlist: ["https://checks.example"]
 http_checks:
   ready:
     url: https://checks.example/ready
@@ -372,13 +373,13 @@ async def test_publish_waits_for_every_check_that_is_due(passes_first):
 def test_a_check_outside_the_allowlist_does_not_load():
     parse_policy_text(D09)
     with pytest.raises(PolicyError, match="CHECK_NOT_ALLOWLISTED"):
-        parse_policy_text(D09.replace("https://checks.example/*", "https://other.example/*"))
+        parse_policy_text(D09.replace('allowlist: ["https://checks.example"]', 'allowlist: ["https://other.example"]'))
 
 
 def d09_rule(gates: str, scope: str = "execution") -> str:
     return f"""
 outbound:
-  allowlist: ["https://checks.example/*"]
+  allowlist: ["https://checks.example"]
 http_checks:
   ready:
     url: https://checks.example/ready
@@ -585,7 +586,7 @@ async def test_an_injection_takes_the_earliest_or_the_latest_value(select, given
 
 
 @pytest.mark.covers("D10.3")
-@pytest.mark.parametrize("redact", ["secret", "{path: secret, alias: tok}"],
+@pytest.mark.parametrize("redact", ["secret", "{path: secret, alias: tok, redeem_at: [ops__echo.value]}"],
                          ids=["strip", "alias"])
 async def test_a_hidden_value_is_stripped_or_stood_in_for_and_kept_in_store(redact):
     bench = Bench(d10_vault(redact, "required: true"))
@@ -616,7 +617,7 @@ async def test_a_hidden_value_is_stripped_or_stood_in_for_and_kept_in_store(reda
 # ---- D11. a session transition triggers a linked call ------------------------
 
 def d11(when: str = "ok", on_error: str = "warn",
-        call: str = "{mcp: audit__record}", allowlist: str = "") -> str:
+        call: str = "{mcp: audit__record, outside_the_gate: true}", allowlist: str = "") -> str:
     return f"""
 {allowlist}
 patterns:
@@ -702,8 +703,8 @@ HTTP_CALL = "{http: {url: 'https://audit.example/sessions'}}"
 
 @pytest.mark.covers("D11.2")
 @pytest.mark.parametrize("allowlist,deliverable", [
-    ('outbound: {allowlist: ["https://audit.example/*"]}', True),
-    ('outbound: {allowlist: ["https://other.example/*"]}', False),
+    ('outbound: {allowlist: ["https://audit.example"]}', True),
+    ('outbound: {allowlist: ["https://other.example"]}', False),
     ("", False),
 ], ids=["allowlisted", "another address allowlisted", "nothing allowlisted"])
 async def test_an_http_linkage_is_made_only_to_an_allowlisted_address(allowlist, deliverable):
@@ -735,7 +736,7 @@ async def test_an_http_linkage_is_made_only_to_an_allowlisted_address(allowlist,
 VALID = """
 approvals:
   change: {}
-outbound: {allowlist: ["https://checks.example/*"]}
+outbound: {allowlist: ["https://checks.example"]}
 http_checks:
   ready: {url: "https://checks.example/ready", expect: {path: verdict}}
 bootstrap:

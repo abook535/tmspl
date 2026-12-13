@@ -1,4 +1,4 @@
-"""The refusal catalogue (ROADMAP D3).
+"""The refusal catalogue.
 
 Refusals are how the DSL explains itself to a caller that cannot read the
 policy, so the catalogue has to stay complete: a code raised in the engine but

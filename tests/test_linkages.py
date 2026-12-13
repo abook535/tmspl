@@ -118,6 +118,32 @@ def test_the_session_s_own_policy_decides_not_the_newest():
     assert [d.linkage for d in gate.start_pattern(other, "work", "r").due] == ["started-v2"]
 
 
+def test_the_model_is_never_shown_what_a_linked_call_answered():
+    """The reply is recorded under "stratigate.linkage:<name>", a name no
+    hiding rule is written for, and the model did not make the call."""
+    memory = Recorder()
+    gate = _gate(memory)
+    sid, (first, second) = _open(gate)
+    gate.report_linkage(first.id, succeeded({"private": "LINKAGE-REPLY-SECRET"}))
+    gate.report_linkage(second.id, failed("HTTP 500: LINKAGE-ERROR-SECRET"))
+
+    ledger = gate.ledger(sid).data
+    text = json.dumps(ledger, default=str)
+    assert "LINKAGE-REPLY-SECRET" not in text
+    assert "LINKAGE-ERROR-SECRET" not in text
+    done = [e for e in ledger["entries"]
+            if e["tool"].startswith("stratigate.linkage:")
+            and e["verdict"] == "link_done"]
+    # it is still told each call was made and how it went
+    assert [e["ok"] for e in done] == [True, False]
+    assert done[0]["result"].startswith("[not shown")
+    assert done[1]["error"].startswith("[not shown")
+    # the operator's record keeps both
+    kept = json.dumps(_rows(memory, sid, first.linkage)
+                      + _rows(memory, sid, second.linkage))
+    assert "LINKAGE-REPLY-SECRET" in kept and "LINKAGE-ERROR-SECRET" in kept
+
+
 def test_only_the_named_session_calls_fire():
     gate = _gate()
     sid, _ = _open(gate)
@@ -184,7 +210,7 @@ def test_a_call_that_cannot_be_made_is_recorded_as_failed_and_not_owed():
 
 
 def test_lint_warns_about_an_address_outside_the_allowlist():
-    outside = POLICY.replace('allowlist: ["https://obs.test/*"]', "allowlist: []")
+    outside = POLICY.replace('allowlist: ["https://obs.test"]', "allowlist: []")
     codes = [f.code for f in lint_policy(policy(outside))]
     assert codes.count("LINKAGE_NOT_ALLOWLISTED") == 1
     assert "LINKAGE_NOT_ALLOWLISTED" not in [f.code for f in lint_policy(policy())]

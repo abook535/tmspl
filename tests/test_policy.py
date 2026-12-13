@@ -14,7 +14,9 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def test_sampler_policy_is_valid_and_lints_clean():
     pol = load_policy(ROOT / "examples" / "policy.sampler.yaml")
-    assert lint_policy(pol) == []                         # loads + coherent
+    # loads + coherent. Its three linkages to a tool each hand on what the
+    # model sent, which the linter says once per linkage; nothing else.
+    assert [f.code for f in lint_policy(pol)] == ["LINKAGE_TAKES_MODEL_INPUT"] * 3
     assert {p.name for p in pol.patterns} >= {
         "read-only-survey", "diagnose-then-remediate", "diagnose-approve-fix",
         "corroborate-then-record"}
@@ -64,20 +66,24 @@ def test_step_max_below_min_rejected():
 
 
 def test_require_clause_shapes():
-    # an argument check needs a returned path
+    # a binding line needs the path it reads
     with pytest.raises(Exception):
-        RequireClause.model_validate({"tools": ["t"], "arg_to_match_return": "service"})
-    # equals and contains are mutually exclusive
+        RequireClause.model_validate({"required_call": "t", "arg_binding": [
+            {"gated_call_arg": "service"}]})
+    # equals and has_item are mutually exclusive
     with pytest.raises(Exception):
-        RequireClause.model_validate({"tools": ["t"], "return": {
-            "path": "p", "equals": "a", "contains": "b"}})
-    # equals/contains need a path
+        RequireClause.model_validate({"required_call": "t", "result_checks": [
+            {"required_call_result_path": "p", "equals": "a", "has_item": "b"}]})
+    # a comparison needs a path
     with pytest.raises(Exception):
-        RequireClause.model_validate({"tools": ["t"], "return": {"equals": "a"}})
-    ok = RequireClause.model_validate({"tools": ["t"], "return": {"path": "p"},
-                                       "arg_to_match_return": "service",
-                                       "min_count": 1})
-    assert "observed" in ok.describe()
+        RequireClause.model_validate({"required_call": "t",
+                                      "result_checks": [{"equals": "a"}]})
+    ok = RequireClause.model_validate({
+        "required_call": "t",
+        "arg_binding": {"required_call_result_path": "p",
+                        "gated_call_arg": "service"},
+        "min_count": 1})
+    assert "this call's argument 'service'" in ok.describe()
 
 
 def test_duplicate_pattern_names_rejected():
@@ -144,3 +150,15 @@ def test_validate_plan_rejects_when_disabled(test_policy):
     })
     with pytest.raises(PolicyError, match="disabled"):
         pol.validate_plan([{"tools": ["x__y"]}])
+
+
+def test_a_host_can_ask_which_session_an_execution_belongs_to():
+    """For a host that keeps something of its own per session (who opened
+    it, say) and is handed an execution id."""
+    from tmspl.gate import Gate
+    gate = Gate(Policy.model_validate({
+        "patterns": [{"name": "p", "steps": [{"tools": ["t__a"]}]}]}), None, tools=["t__a"])
+    sid = gate.open_session("g", "r", gate.policy_version)["gate_session_id"]
+    eid = gate.start_pattern(sid, "p", "r")["execution_id"]
+    assert gate.session_of(eid) == sid
+    assert gate.session_of("exec-nope") is None and gate.session_of(None) is None

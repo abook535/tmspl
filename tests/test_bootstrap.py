@@ -23,6 +23,7 @@ from memory_under_test import Recorder
 
 BOOT_POLICY = """
 classification: {default: gated}
+adhoc_plans: {enabled: true}
 bootstrap:
   description: fix the investigation's scope before any work
   steps:
@@ -32,7 +33,7 @@ patterns:
   - {name: work, steps: [{tools: [t__work]}]}
 rules:
   t__work:
-    requires: [{tool: t__set_scope, scope: session}]
+    requires: [{required_call: t__set_scope, scope: session}]
     inject_args:
       scope_id: {tools: [t__set_scope], path: scope_id, scope: session}
 superflows:

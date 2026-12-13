@@ -1,4 +1,4 @@
-"""D1 / §17 (ROADMAP Epic D, M4): content-fingerprint policy versions +
+"""Content-fingerprint policy versions +
 session pinning.
 
 Exit criteria under test:

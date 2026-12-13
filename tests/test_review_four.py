@@ -1,6 +1,5 @@
 """What the fourth code review (2026-11-23, of ad-hoc plans and tool
-marriage) found, each pinned by a test. Numbers are that review's; the report
-is kept as notes/STAGE-4-5-REVIEW-codex.md."""
+marriage) found, each pinned by a test. Numbers are that review's."""
 
 import json
 
@@ -79,7 +78,7 @@ async def test_a_plan_cannot_reach_a_tool_outside_the_allow_list():
 
 def test_tags_still_work_in_a_plan_and_expand_to_names():
     gate = _gate()
-    started = _submit(gate, _open(gate), [{"tags": ["readers"]}])
+    started = _submit(gate, _open(gate), [{"tools": ["tag:readers"]}])
     assert started.ok
     assert started["pattern"]["steps"][0]["tools"] == ["t__look", "t__scan"]
 
@@ -359,14 +358,14 @@ tags:
 patterns:
   - name: p
     steps:
-      - {name: s, tools: [a__step], requires: [{tools: [a__in_step_requires]}]}
+      - {name: s, tools: [a__step], requires: [{required_call: a__in_step_requires}]}
 rules:
   a__step:
-    requires: [{tools: [a__in_rule_requires]}]
+    requires: [{required_call: a__in_rule_requires}]
     inject_args: {token: {tools: [a__in_inject], path: t}}
 adhoc_plans: {enabled: true, allowed_tools: [a__in_plans, "a__wild*"]}
 linkages:
-  - {name: l, trigger: open_session, call: {mcp: a__in_linkage}}
+  - {name: l, trigger: open_session, call: {mcp: a__in_linkage, outside_the_gate: true}}
 """
 
 

@@ -127,7 +127,7 @@ PATTERN_USING_TAG = """
 patterns:
   - name: tagged
     steps:
-      - {name: s, tags: [diagnostics], min_calls: 1}
+      - {name: s, tools: ["tag:diagnostics"], min_calls: 1}
 """
 
 

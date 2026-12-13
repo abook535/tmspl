@@ -1,6 +1,6 @@
 # Every case in the TMSPL policy permutation chart, as data.
 #
-# Converted from notes/POLICY-PERMUTATION-CHART.md on 2026-11-24. This file is
+# Converted from an earlier chart on 2026-11-24. This file is
 # what the coverage report (tests/permutation_coverage.py) reads: a test says
 # which cases it covers by their `id`.
 #
@@ -64,10 +64,9 @@ groups:
             - tools: [ops__inspect]
             - tools: [ops__apply]
               requires:
-                - tool: ops__inspect
-                  return:
-                    path: health
-                    equals: degraded
+                - required_call: ops__inspect
+                  result_checks:
+                    - {required_call_result_path: health, equals: degraded}
     cases:
     - id: C.1
       row:
@@ -186,18 +185,17 @@ groups:
               min_calls: 0
               max_calls: 6
               requires:
-                - tools: [svc8090__get_red_status, svc8090__get_green_status, svc8090__get_blue_status]
-                  return:
-                    path: group
-                  arg_to_match_return: group
+                - required_calls: [svc8090__get_red_status, svc8090__get_green_status, svc8090__get_blue_status]
+                  arg_binding:
+                    - {required_call_result_path: group, gated_call_arg: group}
 
       rules:
         svc8090__fix_*:
           requires:
-            - {tool: svc8091__check_approval, return: {path: approved, equals: true}, scope: session}
+            - {required_call: svc8091__check_approval, result_checks: [{required_call_result_path: approved, equals: true}], scope: session}
         svc8090__fix_green:                # red and blue have the same rule for their own color
           requires:
-            - {tool: svc8090__get_green_status, return: {path: group}, arg_to_match_return: group}
+            - {required_call: svc8090__get_green_status, arg_binding: [{required_call_result_path: group, gated_call_arg: group}]}
     notes:
     - Choose one fix target, such as **green for alpha**. Assume an active execution, available capacity, a reason, and no call in flight. The table names every missing prerequisite for that first fix.
     - “Missing” means `PREREQ_UNMET`. Look for the group in the fix step’s refusal source, approval in the wildcard rule, and color in the rule for the individual tool. A refusal leaves diagnosis open.
@@ -394,8 +392,8 @@ groups:
       rules:
         svc8090__fix_green:
           requires:
-            - {tool: svc8091__check_approval, return: {path: approved, equals: true}, scope: session}
-            - {tool: svc8090__get_green_status, return: {path: group}, arg_to_match_return: group, scope: execution}
+            - {required_call: svc8091__check_approval, result_checks: [{required_call_result_path: approved, equals: true}], scope: session}
+            - {required_call: svc8090__get_green_status, arg_binding: [{required_call_result_path: group, gated_call_arg: group}], scope: execution}
     cases:
     - id: S11.1
       text: Earlier execution approved and read green → new execution still needs its own green read for that group. Step counts start fresh.
@@ -409,10 +407,9 @@ groups:
       rules:
         svc8090__fix_green:
           requires:
-            - tool: svc8090__get_green_status
-              return:
-                path: group
-              arg_to_match_return: group
+            - required_call: svc8090__get_green_status
+              arg_binding:
+                - {required_call_result_path: group, gated_call_arg: group}
     cases:
     - id: E01.1
       text: 'Read returns `{group: alpha}` → the rule permits fixing alpha. Read returns `{group: beta}` or `{}` → it holds the alpha fix.'
@@ -424,10 +421,9 @@ groups:
       rules:
         svc8090__fix_*:
           requires:
-            - tool: svc8091__check_approval
-              return:
-                path: approved
-                equals: true
+            - required_call: svc8091__check_approval
+              result_checks:
+                - {required_call_result_path: approved, equals: true}
               scope: session
     cases:
     - id: E02.1
@@ -473,8 +469,7 @@ groups:
       rules:
         svc8090__fix_green:
           requires:
-            - {tool: svc8090__get_green_status, return: {path: group}, arg_to_match_return: group}
-            # The demo also requires an approved check in the session.
+            - {required_call: svc8090__get_green_status, arg_binding: [{required_call_result_path: group, gated_call_arg: group}]}
     cases:
     - id: E06.1
       text: '**E06 · Omit the entry name** — eligible fix affects flagged entries of that group/color. Alpha has flagged entries in every color, beta has none, charlie has some in red and blue.'
@@ -544,7 +539,7 @@ groups:
       patterns:
         - name: survey
           steps:
-            - {tags: [reads], min_calls: 0, max_calls: 1}
+            - {tools: ["tag:reads"], min_calls: 0, max_calls: 1}
             - {tools: [ops__inspect], min_calls: 1}
     cases:
     - id: D01.1
@@ -557,11 +552,11 @@ groups:
       rules:
         ops__apply:
           requires:
-            - {tool: ops__inspect, min_count: 2}
-            - {tool: ops__inspect, return: {path: "items.*.state", equals: ready}}
-            - {tool: ops__inspect, return: {path: labels, contains: reviewed}}
-            - {tool: ops__inspect, return: {path: owner}}
-            - {tool: ops__inspect, return: {path: "items.*.id"}, arg_to_match_return: id}
+            - {required_call: ops__inspect, min_count: 2}
+            - {required_call: ops__inspect, result_checks: [{required_call_result_path: items.*.state, equals: ready}]}
+            - {required_call: ops__inspect, result_checks: [{required_call_result_path: labels, has_item: reviewed}]}
+            - {required_call: ops__inspect, result_checks: [{required_call_result_path: owner}]}
+            - {required_call: ops__inspect, arg_binding: [{required_call_result_path: items.*.id, gated_call_arg: id}], any_result: true}
     cases:
     - id: D02.1
       text: Vary zero, one and two qualifying reads. Omit a path, change a value, return an empty collection, or supply an unobserved ID → the corresponding clause stays unmet.
@@ -624,8 +619,8 @@ groups:
               patterns: [inspect]
               iterations: {min: 2}
               complete_when:
-                - {tool: ops__inspect, return: {path: ready, equals: true}}
-                - {tool: ops__inspect, return: {path: reviewed, equals: true}}
+                - {required_call: ops__inspect, result_checks: [{required_call_result_path: ready, equals: true}]}
+                - {required_call: ops__inspect, result_checks: [{required_call_result_path: reviewed, equals: true}]}
               next: [ship]
             - {name: ship, patterns: [apply]}
     cases:
@@ -700,7 +695,7 @@ groups:
     title: An external verdict must pass before a later call
     policy: |
       outbound:
-        allowlist: ["https://checks.example/*"]
+        allowlist: ["https://checks.example"]
       http_checks:
         ready:
           url: https://checks.example/ready
@@ -743,7 +738,7 @@ groups:
         - name: record-open
           trigger: open_session
           when: ok
-          call: {mcp: audit__record}
+          call: {mcp: audit__record, outside_the_gate: true}
           map: {session_id: result.gate_session_id}
           on_error: warn
     cases:
@@ -768,3 +763,204 @@ groups:
       text: Unknown pattern, stage, approval or check reference, malformed approval block, or a loop with tool fields → validation error. Reusing a phase-only tool in a pattern → lint error.
     - id: D12.3
       text: Disconnected superflow stage → lint warning. Valid policy with a required call still outstanding → loads successfully, then refuses an early next step at runtime.
+  - id: D13
+    title: A tool whose rule names an approval, in a step under none
+    policy: |
+      approvals:
+        security: {max_actions: 3}
+      patterns:
+        - name: plain
+          steps:
+            - {tools: [ops__status], min_calls: 0}
+            - {tools: [ops__drain, ops__note], max_calls: 6}
+      rules:
+        ops__drain: {approval: security}
+    cases:
+    - id: D13.1
+      text: Undeclared drain → `NOT_IN_BUNDLE`; note runs undeclared. Declare the drain; pending decision → `BUNDLE_UNAPPROVED` on every tool and on a second declaration. Approved → the drain runs with its declared arguments. Denied → `APPROVAL_DENIED` on the drain; note still runs.
+    - id: D13.2
+      text: Three drains declared as three entries → one request; they run in declared order. A fourth drain → `NOT_IN_BUNDLE`. A second declaration for the step → `ALREADY_DECLARED`. Declaring note with the drain → `TOOL_NOT_BUNDLEABLE`. Declaring note alone → `NO_APPROVAL_BLOCK`.
+    - id: D13.3
+      text: 'List the step''s tools as `ops__*` → the drain is still held. Two steps, each with a protected tool → each has its own declaration; the second before the first is done → `STEP_UNMET`; the second may use what the first returned.'
+    - id: D13.4
+      text: Declare a call with an argument its rule hides → the argument is dropped and reported, the approver never sees it, and passing it again at call time does not put it back.
+    - id: D13.5
+      text: 'A rule naming an approval that is not defined, `or_approved_under` naming one, `or_approved_under` without `approval`, a pattern step setting `together`, or an unknown `approval_mode` → validation error.'
+  - id: D14
+    title: A rule's approval inside an approval block
+    policy: |
+      approvals:
+        change: {}
+        security: {max_actions: 3}
+        deploy: {}
+        dba: {}
+      patterns:
+        - name: under-deploy
+          steps:
+            - approved_by: deploy
+              steps:
+                - {tools: [ops__drain, ops__restart, ops__migrate], max_calls: 6}
+      rules:
+        ops__drain:   {approval: security, or_approved_under: [change]}
+        ops__migrate: {approval: dba}
+    cases:
+    - id: D14.1
+      text: Declare a drain. Block under `security` → one request. Block under `change` → one request, the block's. Block under `deploy` → two, `deploy` then `security`. No block → `security`. Declare only the restart in the `deploy` block → `deploy` alone.
+    - id: D14.2
+      text: Two requests; approve one → `BUNDLE_UNAPPROVED` still; approve both → the calls run. Deny one → the other is withdrawn, cannot be decided, and the declared calls give `APPROVAL_DENIED`. Deciding by the bundle id when it needs two → host error.
+    - id: D14.3
+      text: 'Each approver is shown the whole declaration with the calls theirs is for marked. A tool that accepts an approval an earlier declared tool brought in asks for nothing more; declared the other way round it brings its own. A rule approval''s `max_actions` counts only the calls that need it → `BUNDLE_SIZE` when exceeded.'
+  - id: D15
+    title: Who may decide an approval
+    policy: |
+      approval_mode: hotl      # or hitl, the default
+      approvals:
+        security: {}
+      patterns:
+        - name: plain
+          steps:
+            - {tools: [ops__drain]}
+      rules:
+        ops__drain: {approval: security}
+    cases:
+    - id: D15.1
+      text: '`hitl` (also when the mode is not written): a reviewer''s approval or denial → not taken, the request still waits. A person''s decision → final.'
+    - id: D15.2
+      text: '`hotl`: reviewer approves → approved, the call runs. Reviewer denies → the request waits on a person; the reviewer deciding again → not taken. The person then approves → runs, or denies → `APPROVAL_DENIED`. A person may decide before the reviewer does.'
+    - id: D15.3
+      text: Two requests under `hotl` → each goes through the mode on its own. A decider that is neither a person nor a reviewer → host error.
+  - id: D16
+    title: Approval in a plan the model submits
+    policy: |
+      adhoc_plans: {enabled: true}
+      approvals:
+        security: {}
+        dba: {}
+      rules:
+        ops__drain:   {approval: security}
+        ops__migrate: {approval: dba}
+    cases:
+    - id: D16.1
+      text: '`adhoc_plans` not written → `PLAN_REJECTED` on the schema and no plan gets in. Enabled → the schema lists the tools that need approval, takes a step or an `approve_together` group, and says how to plan for approval. No rule names an approval → the schema says nothing about it.'
+    - id: D16.2
+      text: Plain plan steps → the reply lists the steps that need declaring; each is declared for when reached, and a later one may use what an earlier one returned.
+    - id: D16.3
+      text: '`approve_together` over two steps → undeclared call `NOT_IN_BUNDLE`; one declaration holds every call of both steps, the unprotected one too, with frozen arguments; one request. A group''s declaration that holds nothing protected → approved at once. Two groups → declared in turn.'
+    - id: D16.4
+      text: A group none of whose tools needs approval, an empty group, a nested group, a group with other keys, or a step naming `approval` or `together` → `PLAN_REJECTED`.
+  - id: D17
+    title: A stand-in for a hidden value is turned back only where its rule says
+    policy: |
+      rules:
+        ops__lookup:
+          redact_result:
+            - path: account
+              alias: acct
+              redeem_at: [ops__transfer.account]
+    cases:
+    - id: D17.1
+      text: 'The stand-in passed as `ops__transfer.account` → the tool receives the real value. Passed to another tool, in another argument of that tool, or nested somewhere else → `ALIAS_NOT_REDEEMABLE`, nothing is sent and the real value is in no refusal. No `redeem_at` → redeemed nowhere. A stand-in from another rule at an argument this one may use → refused.'
+    - id: D17.2
+      text: The same value → the same stand-in within a session, a different one in another session, and not a digest of the value alone. Text that only looks like a stand-in, or a stand-in from another session → passed as written.
+    - id: D17.3
+      text: '`redeem_at` without `alias`, or an entry that is not `<tool>.<argument>` → validation error.'
+  - id: D18
+    title: Exact comparison, and lenient comparison where the policy asks for it
+    policy: |
+      rules:
+        ops__delete:
+          requires:
+            - required_call: ops__get
+              arg_binding:
+                - {required_call_result_path: name, gated_call_arg: name}
+        ops__act:
+          requires:
+            - required_call: ops__status
+              result_checks:
+                - {required_call_result_path: state, equals: ready}
+    cases:
+    - id: D18.1
+      text: 'Exactly equal: differing in case, surrounding spaces or type (1 and "1", true and "true", 1 and true) → not equal; 1 and 1.0 → equal. Softly equal: all of those → equal; different values → not.'
+    - id: D18.2
+      text: 'Returned `api-server`; argument `API-Server` or with spaces → `PREREQ_UNMET`; returned 7, argument "7" → `PREREQ_UNMET`; the same value → allowed. With `soft: true` on the binding line → those are allowed and another name is still refused.'
+    - id: D18.3
+      text: '`equals: ready` (or `hard_equals`) against `Ready`, ` ready ` → `PREREQ_UNMET`; `equals: "true"` against true → unmet. `soft_equals: ready` against those → met; against another value → unmet.'
+    - id: D18.4
+      text: 'An http check `expect`: `equals: pass` against ` PASS ` → fail; `equals: true` against "true" or 1 → fail; `soft_equals` against those → pass; against `passed` → fail.'
+    - id: D18.5
+      text: '`inject_args` with `match_arg`: a ticket differing in case → `INJECTION_UNRESOLVED`; with `soft_match: true` → the value is injected.'
+    - id: D18.6
+      text: 'Two of `equals`, `soft_equals`, `has_item`, `has_text`, `exists` together; `contains`; `equals` with `hard_equals`; `soft` on a `result_checks` line; `soft_equals` on an `arg_binding` line; `soft_match` on an injected argument without `match_arg` → validation error.'
+  - id: D19
+    title: A rule on a tool that is not gated
+    policy: |
+      classification:
+        open: [crm__lookup]
+      rules:
+        crm__lookup:
+          redact_result: [ssn]     # refused: an open tool is let straight through
+    cases:
+    - id: D19.1
+      text: 'A rule that sets any field (`redact_result`, `hide_params`, `inject_args`, `requires`, `approval`, `http_check`, a call limit, `mutating`, `repeatable`) on a tool classed `open` or `logged` → validation error naming the tool, its class and the fields.'
+    - id: D19.2
+      text: 'The same when the tool is open or logged by `default`, by a wildcard in `classification`, or the rule is written on a tag that holds it, or on a wildcard that is itself classed open → validation error.'
+    - id: D19.3
+      text: 'A rule on a gated tool; a rule that sets nothing; a rule on a blocked tool → loads.'
+    - id: D19.4
+      text: 'A wildcard rule that matches gated tools and also a tool named under `open` or `logged` → loads, with lint warning `RULE_COVERS_UNGATED_TOOL` for each such tool; none when it matches gated tools only.'
+  - id: D20
+    title: Hiding rules when the policy changes under an open session
+    policy: |
+      rules:
+        crm__lookup:
+          redact_result: [ssn]     # then loaded again without this rule
+    cases:
+    - id: D20.1
+      text: 'A session records a result while its policy hides `ssn`; the rule is removed or narrowed → the session''s ledger and recap still hide it, for calls before and after the change.'
+    - id: D20.2
+      text: 'A session opened after the rule is removed → shown the value; the older session beside it → still not.'
+    - id: D20.3
+      text: 'A rule added after a session opened → hides at once in that session, in its record and in new results.'
+    - id: D20.4
+      text: 'An injected argument recorded while the session''s policy hides it; the rule is removed → still absent from the ledger''s args.'
+    - id: D20.5
+      text: 'A value shown as a stand-in; its alias rule is removed → the ledger still shows the stand-in, not the value.'
+  - id: D21
+    title: What the model is told when a tool with hidden values fails
+    policy: |
+      rules:
+        pay__charge:
+          inject_args: {api_key: {tools: [pay__vault], path: key}}
+        pay__strict:
+          hide_errors: true
+    cases:
+    - id: D21.1
+      text: 'The error text repeats an injected value → that value reads `[hidden]` and the rest is kept, in the reply and in the ledger; every piece of a structured value is cut; a value under four characters is not looked for.'
+    - id: D21.2
+      text: 'The error text repeats a value the session knows by a stand-in → the stand-in is shown in its place.'
+    - id: D21.3
+      text: '`hide_errors: true` → the model is told only that the tool failed, in the reply and the ledger, and still after the rule is removed.'
+    - id: D21.4
+      text: 'A tool with nothing hidden → its error text as the upstream said it.'
+    - id: D21.5
+      text: 'A finished call is marked `hides` when a rule hides part of the tool''s result or an argument, whether or not this result had anything to hide; not otherwise.'
+  - id: D22
+    title: A linkage that calls a tool runs outside the gate, and must say so
+    policy: |
+      classification:
+        blocked: [admin__delete_user]
+      linkages:
+        - name: note-open
+          trigger: open_session
+          call: {mcp: audit__note, outside_the_gate: true}
+          map: {title: args.goal}
+    cases:
+    - id: D22.1
+      text: 'A linkage `call` with `mcp` and no `outside_the_gate: true` → validation error; with it → loads; `outside_the_gate` beside `http` → validation error.'
+    - id: D22.2
+      text: 'A linkage whose tool is classed `blocked`, by name or by wildcard → validation error.'
+    - id: D22.3
+      text: 'A linkage whose tool has a rule → loads, lint warning `LINKAGE_SKIPS_RULE` naming what will not apply.'
+    - id: D22.4
+      text: 'A linkage whose `map` takes `args` or `args.<path>` → lint warning `LINKAGE_TAKES_MODEL_INPUT`, saying whether a refused call fires it too (`when: always`); only `result.` and `const:` values → no warning.'
+

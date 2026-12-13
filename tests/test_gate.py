@@ -25,7 +25,7 @@ patterns:
       - {name: look, tools: [srv__get_row], max_calls: 3}
       - name: change
         tools: [srv__update_row]
-        requires: [{tools: [srv__get_row], return: {path: id}, arg_to_match_return: id}]
+        requires: [{required_call: srv__get_row, arg_binding: [{required_call_result_path: id, gated_call_arg: id}]}]
 rules:
   srv__update_row:
     hide_params: [audit_token]

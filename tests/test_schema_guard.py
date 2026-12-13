@@ -1,4 +1,4 @@
-"""The DSL grammar guard (dev-notes/0001, D2 open item 4).
+"""The DSL grammar guard.
 
 Two halves, and the second matters as much as the first: the guard itself, and
 self-tests proving the classifier actually detects what it claims. A guard that
@@ -44,7 +44,7 @@ def test_the_dsl_grammar_has_not_drifted_from_its_golden():
         + f"\n\nThis needs SCHEMA_VERSION bumped past "
         f"{policy_mod.SCHEMA_VERSION} AND a SchemaMigration that rewrites old "
         f"policies forward, then `{REFRESH}`. If you did not intend to break "
-        "the grammar, revert instead — see dev-notes/0001.")
+        "the grammar, revert instead.")
 
     assert not changes, (
         "DSL grammar changed, but compatibly (no version bump needed):\n  "

@@ -1,4 +1,4 @@
-"""The authoring guide's examples must actually work (ROADMAP D3).
+"""The authoring guide's examples must actually work.
 
 A guide whose snippets do not load is worse than no guide: it teaches a
 spelling the engine rejects, and the reader blames themselves. These tests run
@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from pydantic import ValidationError
 
 from tmspl.model import Policy, RequireClause
 from tmspl.lint import lint_policy
@@ -18,6 +19,13 @@ GUIDE = Path(__file__).resolve().parent.parent / "POLICY-AUTHORING.md"
 FENCE = re.compile(r"```yaml\n(.*?)```", re.DOTALL)
 
 BLOCKS = [(i, text) for i, text in enumerate(FENCE.findall(GUIDE.read_text()))]
+
+# A block the guide presents as a mistake opens with this comment.
+REFUSED = "# DOES NOT LOAD"
+
+
+def test_the_guide_shows_a_mistake_that_is_refused():
+    assert any(text.lstrip().startswith(REFUSED) for _, text in BLOCKS)
 
 
 def test_the_guide_exists_and_has_examples():
@@ -37,9 +45,23 @@ def test_every_yaml_block_is_valid_dsl(index, text):
     whole policies are validated as-is. Either way the real models decide."""
     parsed = yaml.safe_load(text)
 
+    if text.lstrip().startswith(REFUSED):
+        # The guide shows this as a mistake. It has to BE one: placed on a
+        # rule, the policy must be refused.
+        assert set(parsed) == {"requires"}, "a refused example is a requires list"
+        with pytest.raises(ValidationError):
+            Policy.model_validate({
+                "version": 2, "classification": {"default": "gated"},
+                "rules": {"ops__act": {"requires": parsed["requires"]}}})
+        return
+
     if set(parsed) == {"requires"}:
         for entry in parsed["requires"]:
             RequireClause.model_validate(entry)
+        # ... and together, as the clauses of one rule
+        Policy.model_validate({
+            "version": 2, "classification": {"default": "gated"},
+            "rules": {"ops__act": {"requires": parsed["requires"]}}})
         return
 
     parsed.setdefault("version", 2)

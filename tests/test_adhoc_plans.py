@@ -29,7 +29,7 @@ bootstrap:
 rules:
   t__once: {max_calls_per_execution: 1}
   t__act:
-    requires: [{tools: [t__look], return: {path: id}, arg_to_match_return: id}]
+    requires: [{required_call: t__look, arg_binding: [{required_call_result_path: id, gated_call_arg: id}]}]
 adhoc_plans:
   enabled: true
   allowed_tools: ["t__*"]

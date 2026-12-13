@@ -37,7 +37,7 @@ async def landings(bench, eid, calls: int) -> list[str]:
 
 @pytest.mark.covers("D01.1")
 async def test_a_shared_tool_goes_to_the_second_step_once_the_first_is_full():
-    bench = Bench(d01("{tags: [reads], min_calls: 0, max_calls: 1}"))
+    bench = Bench(d01("{tools: [tag:reads], min_calls: 0, max_calls: 1}"))
     eid = bench.start("survey")
     assert await landings(bench, eid, 2) == ["1/2", "2/2"]
     # a tool only the first step takes is now behind
@@ -54,7 +54,7 @@ async def test_a_shared_tool_goes_to_the_second_step_once_the_first_is_full():
     ("min_calls: 1", ["1/2", "1/2", "1/2", "1/2", "1/2"]),          # no maximum
 ], ids=["0-1", "1-1", "2-2", "1-3", "open"])
 async def test_the_first_step_s_bounds_decide_where_a_shared_tool_lands(bounds, lands):
-    bench = Bench(d01("{tags: [reads], %s}" % bounds))
+    bench = Bench(d01("{tools: [tag:reads], %s}" % bounds))
     eid = bench.start("survey")
     assert await landings(bench, eid, len(lands)) == lands
     # the pattern is satisfied only if the second step got its one call
@@ -68,7 +68,7 @@ async def test_the_first_step_s_bounds_decide_where_a_shared_tool_lands(bounds, 
     ("min_calls: 1", 1),
 ], ids=["0-1", "1-1", "2-2", "1-3", "open"])
 async def test_the_first_step_s_minimum_holds_the_second_step_back(bounds, needed):
-    bench = Bench(d01("{tags: [reads], %s}" % bounds))
+    bench = Bench(d01("{tools: [tag:reads], %s}" % bounds))
     eid = bench.start("survey")
     for made in range(needed):                 # each call still short of the minimum
         assert held_by_step(await bench.refused(eid, "ops__close", "STEP_UNMET"), 1)
@@ -79,7 +79,7 @@ async def test_the_first_step_s_minimum_holds_the_second_step_back(bounds, neede
 
 @pytest.mark.covers("D01.2")
 @pytest.mark.parametrize("tools", [
-    "tools: [ops__inspect, ops__list_alerts]", "tags: [reads]", 'tools: ["ops__*"]',
+    "tools: [ops__inspect, ops__list_alerts]", "tools: [tag:reads]", 'tools: ["ops__*"]',
 ], ids=["literal", "tag", "glob"])
 async def test_literal_tools_tags_and_globs_place_a_shared_tool_alike(tools):
     bench = Bench(d01("{%s, min_calls: 0, max_calls: 1}" % tools))
@@ -91,11 +91,11 @@ async def test_literal_tools_tags_and_globs_place_a_shared_tool_alike(tools):
 @pytest.mark.covers("D01.2")
 @pytest.mark.parametrize("first_step", [
     "{tools: []}",
-    "{tags: [no-such-tag]}",
-    "{tags: [reads], min_calls: 3, max_calls: 2}",
+    "{tools: [tag:no-such-tag]}",
+    "{tools: [tag:reads], min_calls: 3, max_calls: 2}",
 ], ids=["empty tools", "unknown tag", "inverted bounds"])
 def test_a_malformed_first_step_does_not_load(first_step):
-    parse_policy_text(d01("{tags: [reads], min_calls: 0, max_calls: 1}"))   # the base loads
+    parse_policy_text(d01("{tools: [tag:reads], min_calls: 0, max_calls: 1}"))   # the base loads
     with pytest.raises((PolicyError, ValidationError)):
         parse_policy_text(d01(first_step))
 
@@ -110,17 +110,20 @@ patterns:
 rules:
   ops__apply:
     requires:
-      - {tool: ops__inspect, min_count: 2}
-      - {tool: ops__inspect, return: {path: "items.*.state", equals: ready}}
-      - {tool: ops__inspect, return: {path: labels, contains: reviewed}}
-      - {tool: ops__inspect, return: {path: owner}}
-      - {tool: ops__inspect, return: {path: "items.*.id"}, arg_to_match_return: id}
+      - {required_call: ops__inspect, min_count: 2}
+      - {required_call: ops__inspect, result_checks: [{required_call_result_path: items.*.state, equals: ready}]}
+      - {required_call: ops__inspect, result_checks: [{required_call_result_path: labels, has_item: reviewed}]}
+      - {required_call: ops__inspect, result_checks: [{required_call_result_path: owner}]}
+      # Five separate facts on one call, each met or unmet by itself. One of
+      # them binds an argument, so the policy has to say that a different
+      # result may meet it: without `any_result` this does not load.
+      - {required_call: ops__inspect, arg_binding: [{required_call_result_path: items.*.id, gated_call_arg: id}], any_result: true}
 """
 GOOD = {"items": [{"id": "a", "state": "ready"}], "labels": ["reviewed"],
         "owner": "sam"}
 # Each clause, by words its description is sure to hold.
 CLAUSES = {"count": "2 prior successful calls", "state": "items.*.state ==",
-           "labels": "labels contains", "owner": "the path 'owner'",
+           "labels": "in the list at labels", "owner": "the path 'owner'",
            "id": "argument 'id'"}
 
 
@@ -197,9 +200,11 @@ async def test_two_reads_with_evidence_for_every_clause_allow_the_apply():
 # for at each scope, with the evidence just inside and just outside it.
 
 SHAPES = {
-    "called": "{tool: ops__inspect, scope: %s}",
-    "value": "{tool: ops__inspect, return: {path: state, equals: ready}, scope: %s}",
-    "binding": "{tool: ops__inspect, return: {path: id}, arg_to_match_return: id, scope: %s}",
+    "called": "{required_call: ops__inspect, scope: %s}",
+    "value": ("{required_call: ops__inspect, result_checks: "
+              "[{required_call_result_path: state, equals: ready}], scope: %s}"),
+    "binding": ("{required_call: ops__inspect, arg_binding: "
+                "[{required_call_result_path: id, gated_call_arg: id}], scope: %s}"),
 }
 SEEN = {"state": "ready", "id": "a"}           # what every inspect returns
 each_shape = pytest.mark.parametrize("shape", list(SHAPES))
@@ -524,7 +529,7 @@ async def test_optional_and_unbounded_loops(bounds, children, skippable):
 # ---- D04. choose a stage and the work it allows ------------------------------
 
 def d04(sessions: str = "sessions:\n  default_superflow: campaign",
-        adhoc_plans: str = "") -> str:
+        adhoc_plans: str = "adhoc_plans: {enabled: true}") -> str:
     return f"""
 patterns:
   - {{name: plan, steps: [{{tools: [ops__plan]}}]}}
@@ -616,8 +621,8 @@ async def test_only_execute_takes_an_adhoc_plan_and_on_its_own_terms():
 
 @pytest.mark.covers("D04.2")
 @pytest.mark.parametrize("policy_wide,steps", [
-    ("adhoc_plans: {max_steps: 1}", [{"tools": [APPLY]}] * 2),         # the stage would take two
-    ("adhoc_plans: {allowed_tools: [ops__plan]}", [{"tools": [APPLY]}]),  # the stage would take apply
+    ("adhoc_plans: {enabled: true, max_steps: 1}", [{"tools": [APPLY]}] * 2),         # the stage would take two
+    ("adhoc_plans: {enabled: true, allowed_tools: [ops__plan]}", [{"tools": [APPLY]}]),  # the stage would take apply
 ], ids=["max_steps", "allowed_tools"])
 async def test_the_policy_wide_plan_limits_apply_in_the_stage_too(policy_wide, steps):
     bench = Bench(d04(adhoc_plans=policy_wide))
@@ -643,8 +648,8 @@ def d05(strict: str = "true", complete_when: bool = True,
         successors: str = "[ship]", more_stages: str = "") -> str:
     conditions = """
         complete_when:
-          - {tool: ops__inspect, return: {path: ready, equals: true}}
-          - {tool: ops__inspect, return: {path: reviewed, equals: true}}""" if complete_when else ""
+          - {required_call: ops__inspect, result_checks: [{required_call_result_path: ready, equals: true}]}
+          - {required_call: ops__inspect, result_checks: [{required_call_result_path: reviewed, equals: true}]}""" if complete_when else ""
     return f"""
 patterns:
   - {{name: inspect, steps: [{{tools: [ops__inspect]}}]}}

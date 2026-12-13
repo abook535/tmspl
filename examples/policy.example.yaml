@@ -37,16 +37,18 @@ classification:
 # step the listed tools may be called in any order. A step "unlocks" the next
 # one once it has min_calls successful calls.
 #
-# `requires` clauses gate on the REMEMBERED results of this execution:
-#   - tools + min_count               -> N prior successful calls of these
-#   - + return: path (+ equals|contains) -> a prior result must prove a
-#                                        value ("*" in a path fans out over
-#                                        lists)
-#   - + arg_to_match_return           -> the gated call's own argument must
-#                                        equal a value returned at
-#                                        return.path in a prior result — the
-#                                        model can only act on what it
-#                                        inspected.
+# `requires` clauses gate on the REMEMBERED results of this execution. A
+# clause names two calls: the REQUIRED call (the earlier one whose result is
+# the evidence) and the GATED call (the one asking for permission now).
+#   - required_call + min_count  -> N prior successful calls of it
+#   - + result_checks            -> lines comparing its RESULT with a value
+#                                   written here (equals | soft_equals |
+#                                   contains, or just the path = present)
+#   - + arg_binding              -> lines tying an ARGUMENT of the gated
+#                                   call to a value in that result: the
+#                                   model can only act on what it inspected.
+# Every line of one clause must hold on the SAME result. Two clauses are two
+# independent facts, which two different results may meet.
 patterns:
   - name: diagnose-then-remediate
     description: >
@@ -63,16 +65,17 @@ patterns:
         min_calls: 0        # remediation is optional…
         max_calls: 1        # …but never more than one restart per iteration
         requires:
-          - tools: [ops__get_status]          # some earlier get_status in
-            return:
-              path: health                      # THIS execution must have
-              equals: degraded                  # reported health == degraded
-            note: "no restart without observed degradation"
-          - tools: [ops__get_status]
-            return:
-              path: service                     # the restart call's `service`
-            arg_to_match_return: service        # argument must be one the
-            note: "only restart what you inspected"   # model actually saw
+          # The REQUIRED call is the earlier one whose result is the evidence;
+          # the GATED call is the restart asking for permission now. Every
+          # line below must hold on the SAME get_status result: the service
+          # being restarted is the one that was seen to be degraded.
+          - required_call: ops__get_status
+            arg_binding:      # the restart's `service` argument must be one
+              - {required_call_result_path: service, gated_call_arg: service}
+            result_checks:    # a get_status returned, and that result said
+              - {required_call_result_path: health, equals: degraded}
+            since: last_mutation  # a reading taken after the last change
+            note: "only restart a service you saw degraded"
       - name: verify
         tools: [ops__get_status]
         min_calls: 1        # always confirm the state you left things in
@@ -138,10 +141,9 @@ patterns:
         tools: [ops__rollback]
         min_calls: 0
         requires:
-          - tools: [ops__check_ticket]
-            return:
-              path: status
-              equals: approved
+          - required_call: ops__check_ticket
+            result_checks:
+              - {required_call_result_path: status, equals: approved}
             scope: session  # approved anywhere this session (survives re-runs)
 
   # APPROVAL BLOCK: the steps inside `approved_by` are BUNDLED. The model
@@ -212,10 +214,108 @@ rules:
                                   # counters: rechecking after a change is a
                                   # legitimate recheck, not a doom loop
     requires:
-      - tools: [ops__get_status]
-        return:
-          path: health
-          equals: degraded
+      - required_call: ops__get_status
+        result_checks:
+          - {required_call_result_path: health, equals: degraded}
+        # How recent must the reading be? A clause that checks a value on a
+        # tool that changes things has to say: `last_mutation` asks for a
+        # reading newer than the last change (look again after every
+        # restart), `ever` says one reading is enough. Neither is assumed.
+        since: last_mutation
+    # Which endings of a restart put earlier readings out of date. The
+    # default is [succeeded, unknown]; add `failed` for a change that adds
+    # up, or leave only `succeeded` for one that is safe to repeat.
+    #   evidence_outdated_after: [succeeded, unknown, failed]
+    # WHAT THE CALL MAY BE GIVEN. `requires` asks what happened before the
+    # call; `args` asks about the call's own arguments, wherever the tool
+    # is called. One comparison an argument (the same ones `result_checks`
+    # makes). A condition is made when the argument is SENT: mark it
+    # `required: true` when it restricts where or what the call acts on, or
+    # it is passed by leaving the argument out. `note` is shown with the
+    # refusal (ARG_CONDITION_UNMET).
+    #   args:
+    #     service:   {like: "staging-*", required: true}
+    #     namespace: {one_of: [dev, staging], required: true}
+    #     grace:     {at_most: 300, note: longer than five minutes needs a change request}
+    #     force:     {exists: false}          # must NOT be sent
+    # More than one comparison on an argument is a group in place of the
+    # comparison; `required` and `note` stay beside it:
+    #     replicas:  {all_of: [{at_least: 1}, {at_most: 10}], required: true}
+    #     namespace: {any_of: [{like: "staging-*"}, {equals: dev}]}
+    # A STEP may ask for more, for calls made in that step, keyed by tool:
+    #   steps:
+    #     - name: fix
+    #       tools: [ops__restart_service]
+    #       args: {ops__restart_service: {grace: {at_most: 60}}}
+    # Both hold. A step can narrow a rule and never widen it: a step limit
+    # that reaches outside the rule's loads with a warning saying what can
+    # actually pass, and one with nothing in common does not load.
+
+  # EITHER OF TWO THINGS, AND SOMETHING THAT MUST NOT HAVE HAPPENED. Every
+  # entry of `requires` must hold. `any_of` holds when one of its entries
+  # does (`all_of` when every one does, for an alternative that needs two
+  # things); a group has a `note` and nothing else, and at least two
+  # entries. `disqualifying_call` is the pair of `required_call`: the
+  # clause holds while NO result in its scope meets its lines. The tool it
+  # names may be called freely; it is the gated call that such a result
+  # disqualifies.
+  #   requires:
+  #     - any_of:
+  #         - {required_call: tickets__get, result_checks: [{required_call_result_path: status, equals: approved}]}
+  #         - {required_call: changes__get, result_checks: [{required_call_result_path: state, equals: signed}]}
+  #       note: needs an approved ticket or a signed change record
+  #     - disqualifying_call: ci__run_tests
+  #       result_checks: [{disqualifying_call_result_path: status, equals: failed}]
+  #       since: last_mutation     # a fix made after the failure clears it
+  # Nothing recorded disqualifies nothing: for "the tests ran and none
+  # failed", also write a `required_call` clause for the pass.
+  # Between the LINES of `result_checks` the same words mean two ways ONE
+  # result can qualify (every line of a clause is judged on the same one):
+  #     - required_call: ops__get_status
+  #       result_checks:
+  #         - {required_call_result_path: region, equals: us}
+  #         - any_of:
+  #             - {required_call_result_path: health, equals: degraded}
+  #             - {required_call_result_path: alerts, at_least: 1}
+
+  # A READING THE MODEL CAN TAKE AGAIN. Steps only move forward, so under
+  # `since: last_mutation` a reading from an earlier step could never be
+  # refreshed. The step that lists it can keep it callable:
+  #   steps:
+  #     - name: look
+  #       tools: [{tool: ops__get_status, stays_callable: true}]
+  # And `mutation_groups` (top level) says which changes outdate which
+  # readings, so that a note on a ticket does not outdate a service reading:
+  #   mutation_groups:
+  #     service: {observed_by: [ops__get_status], mutated_by: [ops__restart_service]}
+  # See POLICY-AUTHORING.md, section 4.
+
+  # WHEN ONE RESULT LISTS MANY THINGS, name the collection with
+  # `one_entry_of`: every line must then hold on the same ENTRY, and the
+  # paths are written as they read inside an entry.
+  #
+  #   ops__delete_volume:
+  #     requires:
+  #       - required_call: ops__list_volumes     # {"volumes": [{...}, {...}]}
+  #         one_entry_of: volumes
+  #         arg_binding:
+  #           - {required_call_result_path: id, gated_call_arg: volume_id}
+  #         result_checks:
+  #           - {required_call_result_path: attached_to, equals: none}
+  #
+  # `one_entry_of_result: true` when the result itself is the list. Where
+  # records are named only by their dictionary key ({"billing": {...}}), an
+  # argument of the gated call fills the key in the path:
+  #   result_checks:
+  #     - {required_call_result_path: "{service}.health", equals: degraded}
+  # A collection inside each entry is named one level down, to three levels:
+  #   one_entry_of: clusters
+  #   arg_binding: [{required_call_result_path: name, gated_call_arg: cluster}]
+  #   within_that_entry:
+  #     one_entry_of: services
+  #     arg_binding: [{required_call_result_path: name, gated_call_arg: service}]
+  #     result_checks: [{required_call_result_path: health, equals: degraded}]
+  # See POLICY-AUTHORING.md, section 4.
 
   # Every successful call of this tool owes the `scale-ok` check (defined
   # under `http_checks`, below); ops__update_incident is refused until its
@@ -255,11 +355,12 @@ rules:
   ops__create_incident:
     redact_result:
       - path: sys_id                  # real id e.g. "INC0012345 / a1b2c3..."
-        alias: snow                   # LLM sees e.g. "snow-3f9a2b1c"
-  # When the LLM later passes that "snow-..." token as an argument to ANY tool
-  # (e.g. ops__update_incident sys_id=snow-3f9a2b1c), stratigate de-tokenizes
-  # it to the real sys_id before forwarding upstream — automatically, no rule
-  # required on the consuming tool. The real id never re-enters the LLM.
+        alias: snow                   # LLM sees e.g. "snow-3f9a2b1c0d4e5f6a"
+        # Where the stand-in is turned back into the real sys_id: this tool,
+        # this argument, and nowhere else. Passed to any other tool the call
+        # is refused, so no tool that stores or echoes what it is given can
+        # be used to read the real id back.
+        redeem_at: [ops__update_incident.sys_id]
 
   # The change ticket. Its id is kept out of what the LLM sees (vault).
   ops__open_change_ticket:
@@ -301,10 +402,20 @@ http_checks:
       session_goal: false           # the session's goal (default false)
     # REQUIRED: what the reply must hold to count as a PASS. Anything else
     # is a fail: a different value, the path missing, a request that
-    # failed, or one whose fate the host cannot say. Three forms:
-    #   { path: verdict, equals: pass }         the value equals this
-    #   { path: checks.*.status, contains: ok } the value contains this
+    # failed, or one whose fate the host cannot say. The forms:
+    #   { path: verdict, equals: pass }         the value is exactly this
+    #   { path: verdict, soft_equals: pass }    ... ignoring case and type
+    #   { path: passed_checks, has_item: lint } a LIST with exactly this item
+    #   { path: summary, has_text: "no errors" } TEXT with this text in it
+    #   { path: score, at_least: 80 }           a NUMBER, 80 or more (also
+    #                                           at_most, above, below)
+    #   { path: verdict, one_of: [pass, warn] } exactly one of these
+    #   { path: verdict, not_equals: fail }     there, and not this
+    #   { path: env, like: "staging-*" }        TEXT matching as a whole
+    #   { path: note, matches_regex: "^OK" }    TEXT where the regex is found
     #   { path: approved_by }                   the path merely exists
+    #   { path: error, equals: null }           it is there, and it is null
+    #   { path: error, exists: false }          nothing is there at all
     # ("*" in a path fans out over lists, as in `requires`.) So a reply of
     # {"verdict": "pass", "checked_by": "capacity-bot"} passes below, and
     # {"verdict": "fail", "why": "over quota"} does not.
@@ -361,7 +472,8 @@ approvals:
 # so the keys the control call used are SWAPPED for the keys the linked call
 # wants (e.g. result.gate_session_id -> external_id).
 #
-# This is the declarative form of samplemcp's hard-coded gnopticon mirror:
+# This is the declarative form of samplemcp's hard-coded mirror of every
+# transition to an outside service:
 # open_super_session -> open_super_session_remote(external_id=super_id, ...),
 # start_sub_sequence -> register_sub_sequence(super_external_id=super_id,
 # flow_name=flow, ...), close_super -> close_super_session_remote(...). Each is
@@ -384,6 +496,7 @@ linkages:
     trigger: open_session
     call:
       mcp: "audit__open_record"            # canonical {upstream}__{tool}
+      outside_the_gate: true
     map:
       external_id: result.gate_session_id
       goal:        args.goal
@@ -416,6 +529,6 @@ linkages:
 # Addresses an HTTP linkage or an http_check may name. One whose address is
 # not matched here is never sent; it is recorded as failed.
 outbound:
-  allowlist: ["https://obs.internal/*", "https://checks.internal/*"]
+  allowlist: ["https://obs.internal", "https://checks.internal"]
 
 max_executions_per_session: null

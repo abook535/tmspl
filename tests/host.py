@@ -11,7 +11,7 @@ gateway's MCP surface does, so a test written against the gateway's client
 reads the same here. That is a convenience for porting, not part of TMSPL.
 
 Where this host shapes something its own way, it copies the gateway's LAZY
-route (see notes/GATEWAY-CALL-ROUTES.md): a gated call answers
+route: a gated call answers
 {"result": ..., "stratigate": status}.
 """
 

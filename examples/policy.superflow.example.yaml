@@ -1,4 +1,4 @@
-# stratigate policy — superflow + nested-loop example (dev-note 0006).
+# stratigate policy — superflow + nested-loop example.
 #
 # A long-running investigation: PLAN what to look into, WORK through the
 # planned leads (each lead its own nested loop of fetch/verify iterations),
@@ -41,7 +41,7 @@ patterns:
         tools: [kb__report_lead]
         max_calls: 1
         requires:
-          - {tool: kb__verify, scope: subtree,
+          - {required_call: kb__verify, scope: subtree,
              note: report only what a child iteration actually verified}
 
   - name: chase-source
@@ -58,7 +58,7 @@ patterns:
         tools: [kb__write_debrief]
         max_calls: 1
         requires:
-          - {tool: kb__report_lead, scope: cycle,
+          - {required_call: kb__report_lead, scope: cycle,
              note: debrief a cycle only after at least one lead was reported}
 
 rules:
