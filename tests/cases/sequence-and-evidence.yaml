@@ -9,8 +9,11 @@ policy:
         - name: remediate
           tools: [ops__restart]
           requires:
-            - {tools: [ops__get_status], return: {path: health, equals: degraded}}
-            - {tools: [ops__get_status], return: {path: service}, arg_to_match_return: service}
+            - required_call: ops__get_status
+              arg_binding:
+                - {required_call_result_path: service, gated_call_arg: service}
+              result_checks:
+                - {required_call_result_path: health, equals: degraded}
   loop_guard: {max_calls_per_execution: 12, max_repeat_identical: 1}
 session: {pattern: diagnose-then-fix}
 calls:

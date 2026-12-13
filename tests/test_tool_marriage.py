@@ -138,7 +138,10 @@ def test_a_warning_when_more_tools_may_appear_and_the_default_is_not_gated():
     """A tool that turns up later, which the policy never named, takes the
     default classification. With `default: open` it could then be called
     outside any session."""
-    loose = POLICY.replace("default: gated", "default: open")
+    # (without the rule: under `default: open` it would be a rule on an open
+    # tool, and such a policy does not load)
+    loose = POLICY.replace("default: gated", "default: open").replace(
+        "  ops__restrat: {max_calls_per_session: 1}\n", "  {}\n")
     gate = Gate(_policy(loose), tools=OPS + DOCS)
     assert gate.operator.tool_report()["warnings"] == []        # all complete
     gate.operator.register_prefix("wiki", ["wiki__append"], status="partial")

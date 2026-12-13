@@ -115,4 +115,15 @@ def test_two_runs_with_the_same_adapters_produce_the_same_ids():
 def test_defaults_still_work_with_no_adapters():
     engine = Engine(_policy(), Recorder())
     sid = engine.open_session("g", "r")["gate_session_id"]
-    assert sid.startswith("sess-") and len(sid) == len("sess-") + 12
+    # the whole of a random uuid, not part of one: an id is what a client
+    # presents to act in a session
+    assert sid.startswith("sess-") and len(sid) == len("sess-") + 32
+    assert all(ch in "0123456789abcdef" for ch in sid[5:])
+
+
+def test_every_kind_of_id_is_the_full_length_and_none_repeat():
+    from tmspl.engine import system_id
+    made = [system_id(prefix) for prefix in ("sess", "exec", "bundle", "call",
+                                             "link", "check") for _ in range(200)]
+    assert all(len(i.split("-", 1)[1]) == 32 for i in made)
+    assert len(set(made)) == len(made)

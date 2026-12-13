@@ -37,9 +37,9 @@ patterns:
         min_calls: 0
         max_calls: 2
         requires:
-          - tools: [ops__get_status]
-            return: {path: service}
-            arg_to_match_return: service
+          - required_call: ops__get_status        # the earlier call; the evidence
+            arg_binding:
+              - {required_call_result_path: service, gated_call_arg: service}
             note: only restart a service whose status you read in this execution
 
   - name: inspect-only
@@ -60,8 +60,9 @@ patterns:
 rules:
   ops__restart:
     requires:
-      - tools: [tickets__check_approval]
-        return: {path: approved, equals: true}
+      - required_call: tickets__check_approval
+        result_checks:
+          - {required_call_result_path: approved, equals: true}
         scope: session
         note: a restart needs an approved sign-off from this session
   tickets__check_approval:
@@ -82,6 +83,22 @@ With this policy:
 
 Every construct is covered in [`POLICY-AUTHORING.md`](POLICY-AUTHORING.md), and
 [`examples/`](examples/) has longer policies.
+
+## Changes in 0.1.0
+
+**This release changes the language incompatibly.** The keys of a `requires`
+clause were renamed so that each says which of the two calls it is about:
+`tools` is now `required_call` (or `required_calls`), `return` is now
+`result_checks` with `required_call_result_path`, and `arg_to_match_return` is now
+`arg_binding` with `gated_call_arg`. A policy in the old spelling does not load;
+the refusal shows what to write instead.
+
+Also new: more comparisons (`not_equals`, `one_of`, `at_least`, `like`,
+`matches_regex` and others), conditions on a call's own arguments (`args`),
+groups (`any_of`, `all_of`), `disqualifying_call`, evidence that goes out of date
+(`since`), `stays_callable`, conditions shown in the schema a model is given,
+approvals on rules, and ceilings on the durations a policy may set.
+[`POLICY-AUTHORING.md`](POLICY-AUTHORING.md) covers all of it.
 
 ## Try it
 

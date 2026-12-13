@@ -72,6 +72,16 @@ class Bench:
         assert ran == [(tool, received)], (tool, ran)
         return done
 
+    async def ends(self, eid: str, tool: str, outcome, **args):
+        """The call is let through and the host reports `outcome` for it
+        (failed(...), unknown(...), not_run(...))."""
+        async def host(arguments):
+            return outcome
+
+        done = await self.gate.run_call(tool, args, host, CallContext(eid, "r"))
+        assert done.refusal is None, (tool, done.refusal)
+        return done
+
     async def refused(self, eid: str, tool: str, code: str, **args):
         """The call is refused with `code` and the host is not asked."""
         done, ran = await self.send(eid, tool, {}, args)

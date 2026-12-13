@@ -46,13 +46,12 @@ patterns:
         min_calls: 0
         max_calls: 6
         requires:
-          - tools:
+          - required_calls:
               - svc8090__get_red_status
               - svc8090__get_green_status
               - svc8090__get_blue_status
-            return:
-              path: group
-            arg_to_match_return: group
+            arg_binding:
+              - {required_call_result_path: group, gated_call_arg: group}
             note: only fix a group you inspected this execution
 
   - name: diagnose-only
@@ -88,10 +87,9 @@ rules:
   # (the approval-flow pattern) and still gate fixes done later.
   svc8090__fix_*:
     requires:
-      - tools: [svc8091__check_approval]
-        return:
-          path: approved
-          equals: true
+      - required_call: svc8091__check_approval
+        result_checks:
+          - {required_call_result_path: approved, equals: true}
         scope: session
         note: a fix requires an approved approval obtained this session
 
@@ -101,24 +99,21 @@ rules:
   # on the tools, they hold in every execution, including an ad-hoc plan.
   svc8090__fix_red:
     requires:
-      - tools: [svc8090__get_red_status]
-        return:
-          path: group
-        arg_to_match_return: group
+      - required_call: svc8090__get_red_status
+        arg_binding:
+          - {required_call_result_path: group, gated_call_arg: group}
         note: fix_red needs get_red_status for that group first
   svc8090__fix_green:
     requires:
-      - tools: [svc8090__get_green_status]
-        return:
-          path: group
-        arg_to_match_return: group
+      - required_call: svc8090__get_green_status
+        arg_binding:
+          - {required_call_result_path: group, gated_call_arg: group}
         note: fix_green needs get_green_status for that group first
   svc8090__fix_blue:
     requires:
-      - tools: [svc8090__get_blue_status]
-        return:
-          path: group
-        arg_to_match_return: group
+      - required_call: svc8090__get_blue_status
+        arg_binding:
+          - {required_call_result_path: group, gated_call_arg: group}
         note: fix_blue needs get_blue_status for that group first
 
   svc8091__request_approval:

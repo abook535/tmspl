@@ -78,7 +78,7 @@ def test_ordering_is_what_the_probe_measures():
 
 
 # --------------------------------------------------------------------------- #
-# dev-note 0006: loop steps and superflows                                      #
+# Loop steps and superflows                                                   #
 # --------------------------------------------------------------------------- #
 
 def test_concrete_tools_reach_loop_children_and_superflow_stages():
@@ -94,7 +94,7 @@ def test_concrete_tools_reach_loop_children_and_superflow_stages():
 
     flow = pol.superflow("investigation")
     flow.stages[1].min_from.tools = ["kb__count_leads"]
-    flow.stages[2].complete_when = [RequireClause(tools=["kb__sign_off"])]
+    flow.stages[2].complete_when = [RequireClause(required_calls=["kb__sign_off"])]
     assert {"kb__count_leads", "kb__sign_off"} <= set(concrete_tools(pol))
 
 

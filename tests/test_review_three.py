@@ -1,6 +1,5 @@
 """What the third code review (2026-11-23, of the stage 3 changes) found,
-each pinned by a test. Numbers are that review's; the report is kept as
-notes/STAGE-3-REVIEW-codex.md.
+each pinned by a test. Numbers are that review's.
 
 Stage 6 then changed what three of these assert: a call's writes are now
 stored together or not at all, so a write that fails leaves the call open
@@ -38,10 +37,11 @@ rules:
   t__act:
     requires:
       - t__peek
-      - {tools: [t__look], return: {path: secret}, arg_to_match_return: key}
+      - {required_call: t__look, arg_binding: [{required_call_result_path: secret, gated_call_arg: key}]}
   t__mint: {}
 approvals: {change: {}}
 wait: {enabled: true, max_seconds: 5}
+adhoc_plans: {enabled: true}
 loop_guard: {max_calls_per_execution: 30, max_repeat_identical: 5}
 """
 

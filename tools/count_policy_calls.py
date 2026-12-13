@@ -212,7 +212,7 @@ async def count_pattern(policy: Policy, pattern: str, requests: list[Request], d
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--policy", type=Path, default=ROOT / "examples/policy.yaml")
-    parser.add_argument("--domain", type=Path, default=ROOT / "examples/call-count-domain.yaml")
+    parser.add_argument("--domain", type=Path, default=ROOT / "tools/call-count-domain.yaml")
     parser.add_argument("--pattern", help="one named pattern (default: every named pattern)")
     parser.add_argument("--depth", type=int, default=2, help="maximum attempted calls")
     parser.add_argument("--dictionary", action="store_true", help="show numeric policy and input dictionaries")

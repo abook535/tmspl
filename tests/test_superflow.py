@@ -1,4 +1,4 @@
-"""Superflows (dev-note 0006): a session-level graph of stages linking
+"""Superflows: a session-level graph of stages linking
 patterns, A -> B -> C -> A, for long-running work.
 
 Covers stage admission and advancement, what counts toward a stage
@@ -25,6 +25,7 @@ from memory_under_test import Recorder
 
 FLOW_POLICY = """
 classification: {default: gated}
+adhoc_plans: {enabled: true}
 patterns:
   - {name: strategy, steps: [{name: plan, tools: [t__commit_plan]}]}
   - name: do_thing
@@ -41,7 +42,7 @@ rules:
       plan_id: {tools: [t__commit_plan], path: plan_id, scope: cycle,
                 select: earliest, required: false}
   t__review:
-    requires: [{tool: t__work, scope: cycle}]
+    requires: [{required_call: t__work, scope: cycle}]
 superflows:
   - name: campaign
     max_cycles: 2
@@ -65,7 +66,7 @@ superflows:
       - name: build
         patterns: [do_thing]
         iterations: {min: 1}
-        complete_when: [{tool: t__mark_done}]
+        complete_when: [{required_call: t__mark_done}]
         next: [wrap]
       - {name: wrap, patterns: [debrief]}
   - name: proven
@@ -73,8 +74,8 @@ superflows:
       - name: build
         patterns: [do_thing]
         complete_when:
-          - {tool: t__work, return: {path: status, equals: ok}}
-          - {tool: t__mark_done, return: {path: checks.*.name, contains: lint}}
+          - {required_call: t__work, result_checks: [{required_call_result_path: status, equals: ok}]}
+          - {required_call: t__mark_done, result_checks: [{required_call_result_path: checks.*.name, equals: lint}]}
         next: [wrap]
       - {name: wrap, patterns: [debrief]}
   - name: loose
@@ -82,7 +83,7 @@ superflows:
     stages:
       - name: build
         patterns: [do_thing]
-        complete_when: [{tool: t__mark_done}]
+        complete_when: [{required_call: t__mark_done}]
         next: [wrap]
       - {name: wrap, patterns: [debrief], next: [build]}
       - {name: elsewhere, patterns: [strategy]}
@@ -555,7 +556,7 @@ def test_shipped_superflow_example_loads_and_lints_clean():
 
 
 def test_unused_new_fields_leave_dumps_and_fingerprints_alone():
-    """dev-note 0006 §2: a policy that uses neither loops nor superflows must
+    """A policy that uses neither loops nor superflows must
     serialize exactly as before, or every gate upgrade would mint new policy
     versions and write pattern rows an older engine cannot read."""
     pol = Policy.model_validate({"patterns": [

@@ -6,7 +6,7 @@ from tmspl.model import Policy
 
 POLICY = """
 classification: {default: gated}
-outbound: {allowlist: ["https://obs.test/*"]}
+outbound: {allowlist: ["https://obs.test"]}
 patterns:
   - name: work
     steps:
@@ -19,7 +19,7 @@ patterns:
 linkages:
   - name: audit-open
     trigger: open_session
-    call: {mcp: audit__open_record}
+    call: {mcp: audit__open_record, outside_the_gate: true}
     map:
       external_id: result.gate_session_id
       goal: args.goal
@@ -30,7 +30,7 @@ linkages:
     on_error: fail
   - name: note-open
     trigger: open_session
-    call: {mcp: audit__note}
+    call: {mcp: audit__note, outside_the_gate: true}
     map: {everything: args}
   - name: recount-http
     trigger: recount
@@ -45,15 +45,15 @@ linkages:
     when: always
   - name: loop-in
     trigger: loop_enter
-    call: {mcp: audit__loop}
+    call: {mcp: audit__loop, outside_the_gate: true}
     map: {parent: args.execution_id, event: result.event}
   - name: loop-out
     trigger: loop_exit
-    call: {mcp: audit__loop}
+    call: {mcp: audit__loop, outside_the_gate: true}
     map: {parent: args.execution_id, event: args.event}
   - name: started
     trigger: execute_pattern
-    call: {mcp: audit__start}
+    call: {mcp: audit__start, outside_the_gate: true}
     map: {pattern: args.pattern, execution: result.execution_id, session: args.gate_session_id}
 """
 

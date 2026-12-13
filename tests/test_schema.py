@@ -1,4 +1,4 @@
-"""DSL schema versioning (ROADMAP D2).
+"""DSL schema versioning.
 
 Two axes are deliberately kept apart:
 
@@ -25,7 +25,7 @@ LINKED = """
 linkages:
   - name: mirror-open
     trigger: open_session
-    call: { mcp: "audit__open_record" }
+    call: {mcp: "audit__open_record", outside_the_gate: true}
     map: { external_id: result.gate_session_id }
 """
 
@@ -123,7 +123,7 @@ def test_declared_version_is_normalized_out_of_the_fingerprint():
 
 
 # --------------------------------------------------------------------------- #
-# The support window, for when there is more than one schema (dev-notes/0001). #
+# The support window, for when there is more than one schema.                #
 # Tested at HYPOTHETICAL versions.                                             #
 # --------------------------------------------------------------------------- #
 

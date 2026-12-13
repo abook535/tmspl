@@ -10,10 +10,10 @@
 #   [x] version / description
 #   [x] tags                    — reusable named tool-pattern sets
 #   [x] classification          — default / open / logged / blocked / hide_blocked
-#   [x] patterns / steps        — tools, tags, min_calls, max_calls
+#   [x] patterns / steps        — tools (names or tag:<name>), min_calls, max_calls
 #   [x] requires (3 shapes)     — tool-called / returned value (equals|contains|exists) / argument match
 #   [x] requires scope          — execution | session
-#   [x] requires via tags       — clause referencing a tag instead of tools
+#   [x] requires via a tag      — required_call: "tag:<name>"
 #   [x] rules                   — per-tool (fnmatch key) global constraints
 #   [x]   max_calls_per_execution / max_calls_per_session
 #   [x]   mutating / repeatable
@@ -23,6 +23,7 @@
 #   [x] loop_guard
 #   [x] adhoc_plans
 #   [x] approvals               — max_actions / expires / description; a block of steps
+#   [x] approval on a rule      — approval / or_approved_under; approval_mode
 #   [x] wait                    — enabled / max_seconds / default_seconds
 #   [x] linkages                — mcp AND http; map sources args/result/const/whole; when; on_error
 #   [x] max_executions_per_session
@@ -47,9 +48,9 @@ description: >
   mirrored to external systems via linkages.
 
 # ----------------------------------------------------------------------------
-# TAGS — reusable named sets of tool patterns. A step or a requires-clause may
-# reference a tag instead of repeating the tool list; tags are expanded into
-# `tools` at load time.
+# TAGS — reusable named sets of tool patterns. Wherever a tool name goes (a
+# step's `tools`, a clause's `required_call`, a rule key …) a tag may be
+# written instead, as "tag:<name>"; it is expanded in place at load time.
 # ----------------------------------------------------------------------------
 tags:
   triage_reads: [ops__get_status, ops__list_alerts, ops__read_logs]
@@ -84,8 +85,9 @@ patterns:
     description: Pure investigation, no side effects.
     steps:
       - name: survey
-        tags: [triage_reads]                # expands to the 3 triage tools …
-        tools: [ops__list_services]         # … plus this one
+        tools:
+          - "tag:triage_reads"              # expands to the 3 triage tools …
+          - ops__list_services              # … plus this one
         min_calls: 1
         max_calls: 20
 
@@ -94,7 +96,7 @@ patterns:
     description: Look before you touch; only restart what you inspected.
     steps:
       - name: triage
-        tags: [triage_reads]
+        tools: ["tag:triage_reads"]
         min_calls: 1
         max_calls: 8
       - name: remediate
@@ -102,16 +104,17 @@ patterns:
         min_calls: 0                         # remediation is optional …
         max_calls: 1                         # … but at most one restart
         requires:
-          - tools: [ops__get_status]         # VALUE gate: some earlier get_status
-            return:
-              path: health                     # result this execution must have
-              equals: degraded                 # reported health == degraded
-            note: "no restart without observed degradation"
-          - tools: [ops__get_status]         # ARGUMENT MATCH: the restart's own
-            return:
-              path: service                    # `service` argument must equal a
-            arg_to_match_return: service       # service a get_status returned
-            note: "only restart what you inspected"
+          # One clause, two sections, ONE result: the get_status result that
+          # names the restart's `service` must also be the one that reported
+          # health == degraded. (Two clauses would be two independent facts,
+          # which two different results could meet; that does not load.)
+          - required_call: ops__get_status   # the EARLIER call; the evidence
+            arg_binding:                     # ARGUMENT BINDING
+              - {required_call_result_path: service, gated_call_arg: service}
+            result_checks:                   # VALUE check
+              - {required_call_result_path: health, equals: degraded}
+            since: last_mutation  # a reading taken after the last change
+            note: "only restart a service you saw degraded"
       - name: verify
         tools: [ops__get_status]
         min_calls: 1                         # always confirm the state you left
@@ -122,14 +125,14 @@ patterns:
     description: Gather evidence, record a required checkpoint, optionally act.
     steps:
       - name: gather
-        tags: [triage_reads]
+        tools: ["tag:triage_reads"]
         min_calls: 1
       - name: checkpoint
         tools: [ops__open_change]
         min_calls: 1
         max_calls: 1
       - name: remediate
-        tags: [remediations]
+        tools: ["tag:remediations"]
         min_calls: 0
       - name: close
         tools: [ops__close_change]
@@ -156,19 +159,18 @@ patterns:
         tools: [ops__rollback]
         min_calls: 0
         requires:
-          - tools: [ops__check_ticket]
-            return:
-              path: status
-              equals: approved
+          - required_call: ops__check_ticket
+            result_checks:
+              - {required_call_result_path: status, equals: approved}
             scope: session                   # approved anywhere this session
 
   # (5) The remaining requires shapes: a TAG-referencing tool-called gate with
-  #     min_count > 1, a `contains` value gate, and a bare-path EXISTENCE gate.
+  #     min_count > 1, a value gate over a list, and a bare-path EXISTENCE gate.
   - name: corroborate-then-record
     description: Require corroboration before recording a change.
     steps:
       - name: gather
-        tags: [triage_reads]
+        tools: ["tag:triage_reads"]
         min_calls: 2                         # at least two reads
         max_calls: 12
       - name: record
@@ -176,16 +178,15 @@ patterns:
         min_calls: 1
         max_calls: 1
         requires:
-          - tags: [triage_reads]             # TOOL-CALLED gate, via a tag
-            min_count: 2                      # ≥ 2 prior triage calls
+          - required_call: "tag:triage_reads"  # TOOL-CALLED gate, via a tag
+            min_count: 2                       # ≥ 2 prior triage calls
             note: "corroborate across at least two reads"
-          - tools: [ops__list_alerts]        # VALUE gate with `contains`
-            return:
-              path: "*.severity"               # "*" fans out over the list
-              contains: high
-          - tools: [ops__get_status]         # EXISTENCE gate: path present, any value
-            return:
-              path: health
+          - required_call: ops__list_alerts    # VALUE gate: some alert is high
+            result_checks:                     # "*" fans out over the list
+              - {required_call_result_path: "*.severity", equals: high}
+          - required_call: ops__get_status     # EXISTENCE gate: path present,
+            result_checks:                     # any value
+              - {required_call_result_path: health}
 
   # APPROVAL BLOCK — the steps inside `approved_by` are bundled: the model
   # declares their calls and arguments (declare_actions), the host is handed
@@ -211,15 +212,26 @@ patterns:
 # ----------------------------------------------------------------------------
 rules:
 
+  # This tool needs approval wherever it is called: in any pattern, in a plan
+  # the model writes, through a wildcard. Inside a block under
+  # change-approval nothing more is asked.
+  ops__drain_node:
+    approval: security-approval
+    or_approved_under: [change-approval]
+
   # Caps + mutating + a global requires (applies even inside an ad-hoc plan).
   ops__restart_service:
     max_calls_per_session: 3                 # hard provenance-backed ceiling
     mutating: true                           # success resets identical-repeat counters
     requires:
-      - tools: [ops__get_status]
-        return:
-          path: health
-          equals: degraded
+      - required_call: ops__get_status
+        result_checks:
+          - {required_call_result_path: health, equals: degraded}
+        # How recent must the reading be? A clause that checks a value on a
+        # tool that changes things has to say: `last_mutation` asks for a
+        # reading newer than the last change (look again after every
+        # restart), `ever` says one reading is enough. Neither is assumed.
+        since: last_mutation
 
   # Per-EXECUTION cap (distinct from per-session).
   ops__read_logs:
@@ -259,15 +271,17 @@ rules:
         scope: session
         select: latest                       # only one sticky ticket, so stable
 
-  # THE VAULT, alias form + hide_params. The real sys_id is replaced by a stable
-  # stand-in token the LLM CAN hold and pass on (auto de-tokenized upstream); an
-  # internal trace arg is removed from the advertised schema entirely.
-  # (A consuming tool like ops__update_incident needs NO rule — when the LLM
-  #  passes the "snow-..." token as any arg, stratigate maps it back upstream.)
+  # THE VAULT, alias form + hide_params. The real sys_id is replaced by a
+  # stand-in token the LLM CAN hold and pass on; an internal trace arg is
+  # removed from the advertised schema entirely. The stand-in is turned back
+  # into the real value only where `redeem_at` says (a tool and an argument).
+  # Passed anywhere else the call is refused. With no `redeem_at` it is a
+  # label only, redeemed nowhere.
   ops__create_incident:
     redact_result:
       - path: sys_id
-        alias: snow                          # LLM sees e.g. "snow-3f9a2b1c"
+        alias: snow                          # LLM sees e.g. "snow-3f9a2b1c0d4e5f6a"
+        redeem_at: [ops__update_incident.sys_id]   # the only place it is turned back
     hide_params: ["internal_trace_id"]
 
 # ----------------------------------------------------------------------------
@@ -291,7 +305,17 @@ adhoc_plans:
 # the diagnose-declare-fix pattern. TMSPL asks nobody anything and keeps no
 # clock: it hands the host the request, and the host reports the decision
 # (gate.report_approval). A request that lapses is reported as denied.
+# Who may decide an approval request. hitl (the default): only a person.
+# hotl: a reviewer the host allows (another model, say) may approve; what it
+# refuses goes to a person.
+approval_mode: hitl
+
 approvals:
+  # Named by the rule on ops__drain_node above: that tool needs this approval
+  # wherever it is called, unless it runs in a block under change-approval.
+  security-approval:
+    max_actions: 2
+    description: Draining a node takes capacity away.
   change-approval:
     max_actions: 4                     # the most calls one declaration may hold
     expires: 3600                      # seconds; handed to the host with the request
@@ -319,6 +343,7 @@ linkages:
     trigger: open_session
     call:
       mcp: "audit__open_record"              # canonical {upstream}__{tool}
+      outside_the_gate: true
     map:
       external_id: result.gate_session_id
       goal:        args.goal
@@ -350,6 +375,7 @@ linkages:
     trigger: close_session
     call:
       mcp: "audit__close_record"
+      outside_the_gate: true
     map:
       payload: args                          # the whole inbound args object
     on_error: warn
@@ -360,6 +386,7 @@ linkages:
     trigger: execute_pattern
     call:
       mcp: "audit__iteration_started"
+      outside_the_gate: true
     map:
       pattern_name: args.pattern
       intent:       args.intent
@@ -371,6 +398,6 @@ linkages:
 # Addresses an HTTP linkage may call. A linkage whose
 # address is not matched here is never sent; it is recorded as failed.
 outbound:
-  allowlist: ["https://obs.internal/*"]
+  allowlist: ["https://obs.internal"]
 
 max_executions_per_session: null

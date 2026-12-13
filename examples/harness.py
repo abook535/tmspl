@@ -33,9 +33,10 @@ patterns:
         tools: [local__write_file]
         requires:
           # only write to a path that was actually read in this pattern
-          - {tools: [local__read_file], return: {path: path},
-             arg_to_match_return: path,
-             note: read the file first; only write to a file you have read}
+          - required_call: local__read_file
+            arg_binding:
+              - {required_call_result_path: path, gated_call_arg: path}
+            note: read the file first; only write to a file you have read
 """
 
 FILES = {"notes.txt": "buy milk"}

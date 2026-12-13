@@ -52,10 +52,29 @@ KINDS = ("session", "execution", "call", "bundle", "policy_version")
 SAVES = tuple(f"save_{kind}" for kind in KINDS)
 
 
-# Debug tracing: set TMSPL_TRACE=1 to print what the engine and memory do as
-# tool calls go through. Goes to stderr, so an MCP server talking over stdout
-# is not disturbed.
-TRACE = os.environ.get("TMSPL_TRACE", "") not in ("", "0")
+# Debug tracing: set TMSPL_TRACE=1 (or true, yes, on) to print what the
+# engine and memory do as tool calls go through. Anything else, "false" and
+# "off" included, leaves it off. Goes to stderr, so an MCP server talking
+# over stdout is not disturbed.
+#
+# A trace line names things (a tool, an id, an outcome) and never carries
+# what a record holds: arguments, results and the policy are real values,
+# some of them hidden from the model, and stderr is read more widely than
+# the record is.
+def trace_wanted(value: str | None) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+TRACE = trace_wanted(os.environ.get("TMSPL_TRACE"))
+
+
+def _named(kind: str, doc: dict) -> str:
+    """A saved record as a trace line may show it: which record, not what
+    is in it."""
+    keys = ("id", "session_id", "execution_id", "tool", "kind", "status",
+            "verdict", "ok")
+    return " ".join(f"{k}={doc[k]}" for k in keys
+                    if isinstance(doc.get(k), (str, int, bool)))
 
 
 def trace(where: str, *parts: Any) -> None:
@@ -124,7 +143,8 @@ class Saves:
         self._failed = 0
 
     def save(self, kind: str, doc: dict) -> None:
-        trace("memory", "save", kind, doc)
+        if TRACE:
+            trace("memory", "save", kind, _named(kind, doc))
         if self._memory is None:
             return
         name = f"save_{kind}"

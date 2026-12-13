@@ -1,9 +1,8 @@
 """The one way a tool call goes through the engine.
 
 A host presents every tool call here and nowhere else. This is the sequence
-Stratigate's gateway writes out twice (once per route); the comparison, and the
-choices made where its two routes differ, are in
-notes/GATEWAY-CALL-ROUTES.md and notes/ROUTE-COMPARISON-RESULTS.md.
+Stratigate's gateway once wrote out twice (once per route); where its two
+routes differed, one choice was made and is kept here.
 
 Two steps, with the tool run by the host in between:
 
@@ -124,6 +123,11 @@ class CallResult:
     error: str | None = None       # set when the call did not succeed
     refusal: Refuse | None = None  # set when the call was refused, or could not be recorded
     outcome: str = "succeeded"     # succeeded | failed | not_run | unknown
+    # True when the policy hides anything about this tool from the session
+    # (part of its result, an argument). The host must then show the model
+    # `result` and `error` as given here and nothing else the tool handed
+    # back: no other content, no text of its own.
+    hides: bool = False
     exception: BaseException | None = field(default=None, repr=False)
     # Outside checks (the policy's http_check) this call's result now owes.
     # The host makes each request and gives the reply to gate.report_check.
@@ -334,7 +338,11 @@ def _settle(engine: Engine, begun: Begun, outcome: Outcome,
                                  outcome=outcome.kind)
     begun.id = None
     if not outcome.ok:
-        return CallResult(tool, cls, ran, None, error=why, outcome=outcome.kind)
+        # The upstream's own words, with what this call hid cut out of them.
+        shown = engine.visible_error(handle.execution.session_id, tool, why,
+                                     handle.tool_args)
+        return CallResult(tool, cls, ran, None, error=shown,
+                          outcome=outcome.kind, hides=True)
     return status
 
 
@@ -360,10 +368,13 @@ async def finish_call(engine: Engine, begun: Begun, outcome: Outcome,
     # prepared for showing. The call itself is settled either way, and the
     # reply says so.
     try:
+        sid = ctx.execution.session_id
         return CallResult(
             tool, begun.classification, True,
-            engine.visible_result(ctx.execution.session_id, tool, recorded),
-            settled, due=list(ctx.checks))
+            engine.visible_result(sid, tool, recorded),
+            settled, due=list(ctx.checks),
+            hides=bool(engine.redact_rules_for(tool, sid)
+                       or engine.hidden_from(tool, sid)))
     except Exception as exc:
         return CallResult(
             tool, begun.classification, True, None, settled,

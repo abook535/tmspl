@@ -1,6 +1,5 @@
 """What the second code review (2026-11-23, of the stage 1 and 2 changes)
 found still wrong, each pinned by a test. Numbers are that review's.
-See notes/STAGE-2-REVIEW-codex.md.
 
 Not covered here because it needs the memory interface to change (stage 6):
 a settlement whose later writes fail (1), and calls open across a rebuild (5).
@@ -252,7 +251,7 @@ patterns:
       - {name: use, tools: [t__use], max_calls: 3}
 rules:
   t__list:
-    redact_result: ["item.secret", {path: item, alias: item}]
+    redact_result: ["item.secret", {path: item, alias: item, redeem_at: [t__use.item]}]
 """
 
 
@@ -444,11 +443,11 @@ patterns:
       - name: act
         tools: [t__act]
         requires:
-          - {tools: [t__look], return: {path: id}, arg_to_match_return: id}
+          - {required_call: t__look, arg_binding: [{required_call_result_path: id, gated_call_arg: id}]}
           - t__scan
 rules:
   t__act:
-    requires: [{tools: [t__ask], return: {path: approved, equals: true}, scope: session}]
+    requires: [{required_call: t__ask, result_checks: [{required_call_result_path: approved, equals: true}], scope: session}]
 loop_guard: {max_calls_per_execution: 30, max_repeat_identical: 1}
 """
 

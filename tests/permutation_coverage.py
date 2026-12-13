@@ -122,9 +122,12 @@ class Coverage:
             try:
                 step = ex.pattern.steps[index]
                 pol = engine._policy_for_ex(ex)
-                tagged = {t for tag in step.tags for t in pol.tags.get(tag, [])}
+                protected = step.loop is None and any(
+                    rule.approval is not None
+                    and (key in step.tools or step.matches(key))
+                    for key, rule in pol.rules.items())
                 seen.pending["step"] |= counter.pairs_of(
-                    StepDef, counter.classify_step(step, tagged))
+                    StepDef, counter.classify_step(step, frozenset(), protected))
             except Exception:          # watching must never break a test
                 pass
 
@@ -164,13 +167,11 @@ class Coverage:
             def _clause_satisfied(engine, ex, clause, args):
                 answer = original(engine, ex, clause, args)
                 try:
-                    if counter.written_clauses([clause]):
-                        pol = engine._policy_for_ex(ex)
-                        tagged = {t for tag in clause.tags
-                                  for t in pol.tags.get(tag, [])}
-                        seen.pending["clause"] |= counter.pairs_of(
-                            RequireClause,
-                            counter.classify_clause(clause, tagged))
+                    for leaf, inside in counter.leaves_in_groups(clause):
+                        if counter.written_clauses([leaf]):
+                            seen.pending["clause"] |= counter.pairs_of(
+                                RequireClause, counter.classify_clause(
+                                    leaf, frozenset(), inside))
                 except Exception:
                     pass
                 return answer

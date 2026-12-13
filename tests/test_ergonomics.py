@@ -30,7 +30,8 @@ def _yaml_clause(text: str) -> RequireClause:
 # --------------------------------------------------------------------------- #
 
 def test_bare_string_is_an_existence_clause():
-    assert _clause("ops__get_status") == _clause({"tools": ["ops__get_status"]})
+    assert _clause("ops__get_status") == _clause(
+        {"required_calls": ["ops__get_status"]})
 
 
 def test_bare_string_in_a_real_step():
@@ -48,8 +49,9 @@ patterns:
           - ops__get_status
 """))
     clause = pol.pattern("p").steps[1].requires[0]
-    assert clause.tools == ["ops__get_status"]
-    assert clause.min_count == 1 and clause.path is None
+    assert clause.required_calls == ["ops__get_status"]
+    assert clause.min_count == 1
+    assert not clause.arg_binding and not clause.result_checks
 
 
 def test_bare_string_accepts_a_tag_sigil():
@@ -68,65 +70,76 @@ patterns:
         requires:
           - "tag:reads"
 """))
-    assert pol.pattern("p").steps[1].requires[0].tools == [
+    assert pol.pattern("p").steps[1].requires[0].required_calls == [
         "ops__get_status", "ops__list_alerts"]
 
 
 # --------------------------------------------------------------------------- #
-# `tool:` singular                                                             #
+# `required_call:` singular                                                    #
 # --------------------------------------------------------------------------- #
 
-def test_tool_singular_matches_the_verbose_form():
-    short = _yaml_clause("{tool: ops__get_status, return: {path: health, equals: degraded}}")
-    long = _yaml_clause("{tools: [ops__get_status], return: {path: health, equals: degraded}}")
+def test_required_call_singular_matches_the_list_form():
+    short = _yaml_clause("{required_call: ops__get_status, result_checks: "
+                         "[{required_call_result_path: health, equals: degraded}]}")
+    long = _yaml_clause("{required_calls: [ops__get_status], result_checks: "
+                        "[{required_call_result_path: health, equals: degraded}]}")
     assert short == long
 
 
-def test_tool_and_tools_together_is_refused():
+def test_required_call_and_required_calls_together_is_refused():
     with pytest.raises(Exception, match="not both"):
-        _clause({"tool": "a__b", "tools": ["a__c"]})
+        _clause({"required_call": "a__b", "required_calls": ["a__c"]})
+
+
+def test_one_line_matches_a_list_of_one_line():
+    line = {"required_call_result_path": "health", "equals": "degraded"}
+    assert _clause({"required_call": "a__b", "result_checks": line}) == _clause(
+        {"required_call": "a__b", "result_checks": [line]})
 
 
 # --------------------------------------------------------------------------- #
-# An argument check has one spelling: `return:` + `arg_to_match_return`        #
+# An argument check has one spelling: a line of `arg_binding`                  #
 # --------------------------------------------------------------------------- #
 
 def test_bind_is_not_a_key():
     with pytest.raises(Exception, match="bind"):
-        _clause({"tool": "a__b", "bind": "service"})
+        _clause({"required_call": "a__b", "bind": "service"})
 
 
 def test_an_argument_check_describes_the_argument_and_the_returned_path():
     """describe() is what the LLM is shown on refusal."""
-    clause = _yaml_clause("{tool: ops__get_status, return: {path: name}, "
-                          "arg_to_match_return: service}")
-    assert (clause.path, clause.arg_to_match_return) == ("name", "service")
-    assert "argument 'service'" in clause.describe() and "'name'" in clause.describe()
+    clause = _yaml_clause("{required_call: ops__get_status, arg_binding: "
+                          "[{required_call_result_path: name, gated_call_arg: service}]}")
+    [line] = clause.arg_binding
+    assert (line.required_call_result_path, line.gated_call_arg) == ("name", "service")
+    assert "argument 'service'" in clause.describe() and "name" in clause.describe()
 
 
 # --------------------------------------------------------------------------- #
-# The verbose form is untouched                                                #
+# Every shape validates                                                        #
 # --------------------------------------------------------------------------- #
 
-def test_every_verbose_shape_still_validates():
-    _yaml_clause("{tools: [a__b]}")
-    _yaml_clause("{tools: [a__b], min_count: 3}")
-    _yaml_clause("{tools: [a__b], return: {path: x}}")
-    _yaml_clause("{tools: [a__b], return: {path: x, equals: y}}")
-    _yaml_clause("{tools: [a__b], return: {path: x, contains: y}}")
-    _yaml_clause("{tools: [a__b], return: {path: x}, arg_to_match_return: y, scope: session}")
-    _yaml_clause("{tags: [t], return: {path: x}}")
+def test_every_shape_validates():
+    _yaml_clause("{required_calls: [a__b]}")
+    _yaml_clause("{required_calls: [a__b], min_count: 3}")
+    _yaml_clause("{required_call: a__b, result_checks: [{required_call_result_path: x}]}")
+    _yaml_clause("{required_call: a__b, result_checks: [{required_call_result_path: x, equals: y}]}")
+    _yaml_clause("{required_call: a__b, result_checks: [{required_call_result_path: x, has_item: y}]}")
+    _yaml_clause("{required_call: a__b, arg_binding: [{required_call_result_path: x, gated_call_arg: y}], scope: session}")
+    _yaml_clause("{required_call: 'tag:t', result_checks: [{required_call_result_path: x}]}")
 
 
 def test_shorthand_does_not_bypass_clause_validation():
-    """A shorthand must not become a hole in the shape rules — an argument
-    check without a returned path is still nonsense however it was spelled."""
-    with pytest.raises(Exception, match="also needs 'return:'"):
-        _clause({"tool": "a__b", "arg_to_match_return": "service"})
-    with pytest.raises(Exception, match="not both"):
-        _clause({"tool": "a__b", "return": {"path": "x", "equals": 1, "contains": 2}})
+    """A shorthand must not become a hole in the shape rules: a binding line
+    without the path it reads is still nonsense however it was spelled."""
+    with pytest.raises(Exception, match="required_call_result_path"):
+        _clause({"required_call": "a__b",
+                 "arg_binding": {"gated_call_arg": "service"}})
+    with pytest.raises(Exception, match="a line makes one comparison"):
+        _clause({"required_call": "a__b", "result_checks": {
+            "required_call_result_path": "x", "equals": 1, "has_item": 2}})
 
 
 def test_an_empty_clause_is_still_refused():
-    with pytest.raises(Exception, match="at least one tool"):
+    with pytest.raises(Exception, match="needs the earlier call"):
         _clause({})

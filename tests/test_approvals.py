@@ -18,6 +18,7 @@ from tmspl.results import HostError
 
 POLICY = """
 classification: {default: gated}
+adhoc_plans: {enabled: true}
 loop_guard: {max_repeat_identical: 5}
 approvals:
   change:
@@ -122,10 +123,16 @@ async def test_declaring_hands_the_host_the_request_the_approver_is_shown():
     reply = gate.declare_bundle(ctx.execution_id, [DRAIN, RESTART], "drain then restart")
     assert reply.ok and reply["status"].startswith("declared")
     [due] = reply.due
-    assert (due.kind, due.linkage, due.id) == ("approval", "change", reply["bundle_id"])
+    # one request, for the block's approval; its id is the request's own
+    assert reply["approvals"] == [{"request_id": due.id, "approval": "change"}]
+    assert (due.kind, due.linkage, due.id) == (
+        "approval", "change", reply["bundle_id"] + ".1")
     assert due.session_id == sid and due.execution_id == ctx.execution_id
     shown = due.arguments
-    assert shown["actions"] == [DRAIN, RESTART]
+    assert [{"tool": a["tool"], "args": a["args"]}
+            for a in shown["actions"]] == [DRAIN, RESTART]
+    assert all(a["for_this_approval"] for a in shown["actions"])
+    assert (shown["mode"], shown["also_needs"]) == ("hitl", [])
     assert shown["steps"] == ["drain", "fix"]
     assert (shown["pattern"], shown["intent"], shown["reason"]) == (
         "remediate", "fix the api", "drain then restart")
@@ -154,8 +161,9 @@ async def test_once_approved_only_what_was_declared_runs_as_declared():
     gate, memory, sid, ctx = await _looked()
     bundle = gate.declare_bundle(ctx.execution_id, [DRAIN, RESTART], "r")["bundle_id"]
     verdict = gate.report_approval(bundle, True, by="sam", note="go ahead")
-    assert verdict == {"bundle_id": bundle, "approval": "change",
-                       "verdict": "approved"}
+    assert verdict == {"request_id": bundle + ".1", "bundle_id": bundle,
+                       "approval": "change", "verdict": "approved",
+                       "bundle": "approved"}
     assert gate.due_calls(sid) == []
     # the frozen arguments are used, whatever is passed now
     begun, done = await _call(gate, ctx, "ops__drain", {"node": "HACKED"})
@@ -210,8 +218,8 @@ async def test_a_single_step_can_be_under_an_approval():
 async def test_steps_apart_are_separate_blocks_each_declared_in_turn():
     gate, _, _, ctx = _started("two-blocks")
     eid = ctx.execution_id
-    # only the first block's tools can be declared now
-    assert gate.declare_bundle(eid, [RESTART], "r").error.code == "TOOL_NOT_BUNDLEABLE"
+    # the second block cannot be declared for before the first is done
+    assert gate.declare_bundle(eid, [RESTART], "r").error.code == "STEP_UNMET"
     first = gate.declare_bundle(eid, [DRAIN], "r")["bundle_id"]
     gate.report_approval(first, True)
     await _call(gate, ctx, "ops__drain")

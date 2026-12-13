@@ -1,6 +1,6 @@
 # Registering tests against the permutation chart
 
-2026-11-26. All 112 cases in [chart.yaml](chart.yaml) are registered. Which tests cover which case is in [REPORT.md](REPORT.md), rewritten by every full run. This file records the rule used and what the tests turned up. The plan for them is [notes/PERMUTATION-TEST-PLAN.md](../../notes/PERMUTATION-TEST-PLAN.md).
+2026-11-26. All 112 cases in [chart.yaml](chart.yaml) are registered. Which tests cover which case is in [REPORT.md](REPORT.md), rewritten by every full run. This file records the rule used and what the tests turned up.
 
 History: a first pass registered 47 existing tests. A Codex review withdrew 17 and added 1. The plan's stricter rules then withdrew the 6 it had objected to and I had kept (S09.2, S06.1, DEMO.7, S01.1, P02.2, E06.1), and S10.2 stopped being a case (it states no outcome; the chart now has 112). Sections A to D, DEMO, FIX, S01 to S11, E01 to E07, P01 to P06 and D01 to D12 have since been covered by tests written for them.
 

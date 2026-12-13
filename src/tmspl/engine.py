@@ -28,8 +28,12 @@ from __future__ import annotations
 import copy
 import functools
 import hashlib
+import hmac
 import inspect
 import json
+import operator
+import re
+import secrets
 import threading
 import time
 import uuid
@@ -39,9 +43,11 @@ from typing import Any, Callable
 
 from .linkage import ARG_NAMES, DueCall, build_arguments, fill_url
 from .lint import lint_plan
-from .model import (CountFrom, InjectArg, PatternDef,
-                    Policy, PolicyError, RedactRule, RequireClause, StageDef,
-                    SuperflowDef, scope_phrase, version_id)
+from .model import (ArgCondition, BindingLine, CheckLine, StepDef, CountFrom, InjectArg, PatternDef,
+                    Policy, PolicyError, REGEX_VALUE_CAP, RedactRule,
+                    RequireClause, ResultPath, StageDef, SuperflowDef,
+                    is_number, path_steps, path_words, scope_phrase,
+                    version_id)
 from .names import split_tool_name
 from .refusals import recovery_for
 from .results import AdapterError, HostError, Refuse, Refused
@@ -53,6 +59,68 @@ from .memory import DOC_VERSION, Saves, trace
 EXEC_ARG = "execution_id"
 REASON_ARG = "reason"
 _IN_ARGS = object()     # "read the session reference out of the arguments"
+
+# Shown to the model in place of the reply to a linkage or an http check.
+# Shown to the model in place of the error text of a tool whose rule sets
+# `hide_errors`.
+ERROR_WITHHELD = ("the tool reported an error. Its text is not shown, because "
+                  "the policy hides this tool's errors; it is kept for the "
+                  "operator")
+# Shown in an error's text where a value the policy hides stood.
+HIDDEN_IN_ERROR = "[hidden]"
+# A hidden value shorter than this is not looked for in an error's text: it
+# would be found by chance in ordinary words.
+_SHORTEST_SCRUBBED = 4
+
+OUTSIDE_REPLY_WITHHELD = ("[not shown: the reply to a call the gate made "
+                          "itself is kept for the operator]")
+
+
+def plan_approval_guide(protected: list[str]) -> dict:
+    """What a model writing a plan is told about approval, before it writes
+    one: which tools need it, how it is given, and how to shape the plan."""
+    return {
+        "tools_needing_approval": list(protected),
+        "how": "A call to one of these tools runs only after you declare it "
+               "with declare_actions, giving its exact arguments, and it is "
+               "approved. The arguments are fixed when declared: whatever "
+               "you pass when you make the call is ignored.",
+        "one_declaration_per_step":
+            "A step is declared for ONCE. Put every call in it that needs "
+            "approval in that one declaration, each as its own entry with "
+            "its own arguments (three calls of one tool are three entries). "
+            "After it, a further call that needs approval in that step is "
+            "refused; to do more you recount and start again.",
+        "look_first":
+            "Put the steps that find out what you need to know (status, "
+            "logs, lists) BEFORE any step that needs approval. A plan that "
+            "discovers what to change while it is changing things runs out "
+            "of room.",
+        "when_to_group":
+            'Wrap consecutive steps as {"approve_together": [step, ...]} '
+            "when you already know every argument of every call in them "
+            "before the first one runs. You then declare ALL their calls "
+            "once, before the first of those steps, including calls that "
+            "would not need approval on their own. Whoever approves is "
+            "asked once and sees the whole change.",
+        "when_not_to_group":
+            "Keep steps separate when a later call needs a value that an "
+            "earlier one returns: arguments are fixed when declared, so "
+            "that value would not exist yet. Declare the first step's "
+            "calls when you reach it, use the result, then declare the "
+            "next step's.",
+        "why":
+            "Whoever approves is approving exactly what will run. One "
+            "complete request is decided faster than several partial ones, "
+            "and a declaration filled in with guesses will be denied or "
+            "will fail when it runs.",
+    }
+
+
+def _records_outside_call(tool: str) -> bool:
+    """A call record the engine wrote for a linkage or an http check, under a
+    name of its own and not a real tool's."""
+    return tool.startswith(("stratigate.linkage:", "validate:"))
 
 
 def _no_wildcards(name: str) -> None:
@@ -74,7 +142,7 @@ def _literal_tool_names(pol: Policy) -> set[str]:
 
     def from_clauses(clauses) -> None:
         for clause in clauses or ():
-            groups.append(getattr(clause, "tools", None) or [])
+            groups.append(clause.calls)
 
     def from_steps(steps) -> None:
         for step in steps:
@@ -107,8 +175,11 @@ def _literal_tool_names(pol: Policy) -> set[str]:
 
 
 def system_id(prefix: str) -> str:
-    """The default id source: random."""
-    return f"{prefix}-{uuid.uuid4().hex[:12]}"
+    """The default id source: random, and all of it (122 random bits). A
+    session or execution id is what a client presents to act in that
+    session, so it must not be guessable; nothing is gained by cutting it
+    short."""
+    return f"{prefix}-{uuid.uuid4().hex}"
 
 
 def collect_path(obj: Any, path: str) -> list[Any]:
@@ -141,20 +212,179 @@ def collect_path(obj: Any, path: str) -> list[Any]:
     return matches
 
 
-def _values_equal(a: Any, b: Any) -> bool:
-    if a == b:
+def _key_from(value: Any) -> str | None:
+    """The key an argument names when it fills a path: text as it is, a
+    number as it is written. Anything else names no key."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return None
+
+
+def read_path(obj: Any, path: ResultPath, args: dict | None = None
+              ) -> tuple[list[Any], bool]:
+    """Every value at `path` in `obj`, for a line of a requires clause, and
+    whether the path ran into a LIST where it needed a named key (the mark
+    of a collection that the clause should have named with `one_entry_of`).
+
+    A key filled from an argument of the gated call is looked up as ONE
+    literal key of a dictionary: "a.b" or "*" as an argument is a key
+    spelled exactly that, never path syntax."""
+    matches: list[Any] = []
+    met_list = False
+
+    def walk(current: Any, steps: list[tuple[str, str]]) -> None:
+        nonlocal met_list
+        if not steps:
+            matches.append(current)
+            return
+        (kind, name), rest = steps[0], steps[1:]
+        if kind == "each":
+            if isinstance(current, list):
+                for item in current:
+                    walk(item, rest)
+            elif isinstance(current, dict):
+                for item in current.values():
+                    walk(item, rest)
+            return
+        if kind == "arg":
+            key = _key_from((args or {}).get(name))
+            if key is not None and isinstance(current, dict) and key in current:
+                walk(current[key], rest)
+            return
+        if isinstance(current, dict) and name in current:
+            walk(current[name], rest)
+        elif isinstance(current, list):
+            try:
+                walk(current[int(name)], rest)
+            except (ValueError, IndexError):
+                met_list = True
+
+    walk(obj, path_steps(path))
+    return matches, met_list
+
+
+def _entries(result: Any, clause: Any) -> list[Any] | None:
+    """What the lines of `clause` (or of one `within_that_entry` level of
+    it) are judged on, one at a time: the result itself, or each entry of
+    the collection the level names. None when it names a collection and
+    nothing holds one there."""
+    if clause.one_entry_of is None \
+            and not getattr(clause, "one_entry_of_result", False):
+        return [result]
+    if clause.one_entry_of is None:
+        found = [result]
+    else:
+        found, _ = read_path(result, clause.one_entry_of)
+    if len(found) != 1:
+        return None
+    holder = found[0]
+    if isinstance(holder, list):
+        return holder
+    if isinstance(holder, dict):
+        return list(holder.values())      # the keys are ignored
+    return None
+
+
+def _hard_equal(a: Any, b: Any) -> bool:
+    """Exactly equal: text character for character, and a boolean, a number
+    and text never equal to one another. (Python alone would call True and 1
+    equal.) 1 and 1.0 are the same number."""
+    if isinstance(a, bool) or isinstance(b, bool):
+        return isinstance(a, bool) and isinstance(b, bool) and a == b
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+        return a == b
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_hard_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(map(_hard_equal, a, b))
+    return a == b
+
+
+def _soft_equal(a: Any, b: Any) -> bool:
+    """Equal, ignoring case, surrounding spaces and type: "2" matches 2 and
+    "true" matches True. Only where a policy asks for it."""
+    if _hard_equal(a, b):
         return True
-    # Lenient scalar comparison so "2" matches 2 and "true" matches True.
+    plain = (int, float, bool)
+    if isinstance(a, plain) and isinstance(b, plain):
+        return a == b                  # 1 and True, 0 and False
     if isinstance(a, (str, int, float, bool)) and isinstance(b, (str, int, float, bool)):
         return str(a).strip().lower() == str(b).strip().lower()
     return False
 
 
-def _value_contains(value: Any, needle: Any) -> bool:
-    try:
-        return needle in value
-    except TypeError:
-        return False
+def _texts_in(value: Any) -> list[str]:
+    """Every piece of a value as it could appear in text, long enough to be
+    looked for (see _SHORTEST_SCRUBBED)."""
+    if isinstance(value, dict):
+        return [t for v in value.values() for t in _texts_in(v)]
+    if isinstance(value, list):
+        return [t for v in value for t in _texts_in(v)]
+    if value is None or isinstance(value, bool):
+        return []
+    text = str(value)
+    return [text] if len(text) >= _SHORTEST_SCRUBBED else []
+
+
+def _values_equal(a: Any, b: Any, soft: bool = False) -> bool:
+    return _soft_equal(a, b) if soft else _hard_equal(a, b)
+
+
+def _has_item(value: Any, item: Any) -> bool:
+    """The value is a list and one item is exactly `item`. Nothing is
+    converted: text is not searched, and a mapping's keys are not items."""
+    return isinstance(value, list) and any(_hard_equal(v, item) for v in value)
+
+
+def _has_text(value: Any, text: Any) -> bool:
+    """The value is text and `text` appears in it, case and spaces counting."""
+    return isinstance(value, str) and isinstance(text, str) and text in value
+
+
+def _not_equal(value: Any, other: Any) -> bool:
+    return not _hard_equal(value, other)
+
+
+def _one_of(value: Any, allowed: Any) -> bool:
+    return any(_hard_equal(value, a) for a in allowed)
+
+
+def _numeric(compare: Callable[[Any, Any], bool]) -> Callable[[Any, Any], bool]:
+    """A comparison of two numbers. Anything else, text that reads as a
+    number and booleans included, does not pass."""
+    return lambda value, bound: is_number(value) and compare(value, bound)
+
+
+@functools.lru_cache(maxsize=512)
+def _like_pattern(pattern: str) -> re.Pattern:
+    return re.compile(".*".join(map(re.escape, pattern.split("*"))), re.DOTALL)
+
+
+def _like(value: Any, pattern: Any) -> bool:
+    """The value is text and the WHOLE of it matches the pattern, in which
+    "*" stands for any text, none included. Case counts."""
+    return (isinstance(value, str)
+            and _like_pattern(pattern).fullmatch(value) is not None)
+
+
+def _matches_regex(value: Any, pattern: Any) -> bool:
+    """The value is text, no longer than the cap, and the pattern is found
+    in it. What the pattern means is Python's `re`, and nothing more."""
+    return (isinstance(value, str) and len(value) <= REGEX_VALUE_CAP
+            and re.search(pattern, value) is not None)
+
+
+_COMPARISONS: dict[str, Callable[[Any, Any], bool]] = {
+    "equals": _hard_equal, "soft_equals": _soft_equal,
+    "not_equals": _not_equal, "one_of": _one_of,
+    "at_least": _numeric(operator.ge), "at_most": _numeric(operator.le),
+    "above": _numeric(operator.gt), "below": _numeric(operator.lt),
+    "like": _like, "matches_regex": _matches_regex,
+    "has_item": _has_item, "has_text": _has_text}
 
 
 def _locations(obj: Any, path: str) -> list[tuple[Any, Any]]:
@@ -465,7 +695,7 @@ class ExecutionState:
     # here, plus every finished one in `calls` whether it succeeded or failed.
     # A REQUIREMENT (min_calls, requires) still counts only successes.
     running: list[Admission] = field(default_factory=list)
-    # Nested loops (dev-note 0006): a child iteration knows its parent and
+    # Nested loops: a child iteration knows its parent and
     # the parent's loop step; a parent holds its children (rebuilt on
     # rehydrate, never persisted as such).
     parent_id: str | None = None
@@ -574,7 +804,58 @@ class ExecutionState:
                          current_args: dict | None = None) -> tuple[bool, str | None]:
         """Evaluate one prerequisite against this execution's remembered
         results (execution scope). Returns (satisfied, failure_detail)."""
-        return evaluate_clause(self.calls, clause, current_args, "execution")
+        return judge_clause(clause, lambda leaf: evaluate_clause(
+            self.calls, leaf, current_args, "execution"), "execution")
+
+
+def _disqualified_words(clause: RequireClause, scope_word: str) -> str:
+    """Why a `disqualifying_call` clause does not hold, and whether that can
+    change: the model must not be left retrying a call that stays closed."""
+    said = (f"a result of {' or '.join(clause.required_calls)} that the "
+            f"policy says disqualifies this call was recorded this "
+            f"{scope_word}")
+    if clause.since == "last_mutation":
+        return (said + ". It stops counting once a change is made after it: "
+                "this requirement reads results since the last change only")
+    if clause.scope == "session":
+        return (said + ". Nothing recorded later changes that: this call is "
+                "closed for the rest of this session")
+    return (said + f". It counts until this {scope_word} ends; nothing "
+            f"recorded later in the same {scope_word} changes that")
+
+
+def judge_clause(clause: RequireClause,
+                 plain: Callable[[RequireClause], tuple[bool, str | None]],
+                 scope_word: Callable[[RequireClause], str] | str = "execution"
+                 ) -> tuple[bool, str | None]:
+    """Whether an entry of `requires` (or `complete_when`) holds: a clause,
+    a `disqualifying_call` clause, or a group of them. `plain` judges ONE
+    clause as an ordinary requirement ("such a result is there"), over the
+    calls of that clause's own scope; the rest is decided from that.
+
+      any_of               one entry holds
+      all_of               every entry holds
+      disqualifying_call   NO such result is there"""
+    if clause.group is not None:
+        kind, entries = clause.group
+        judged = [(entry, judge_clause(entry, plain, scope_word))
+                  for entry in entries]
+        failed = [(entry, why) for entry, (ok, why) in judged if not ok]
+        if kind == "any_of":
+            if len(failed) < len(entries):
+                return True, None
+            return False, "none of the alternatives holds. " + " ".join(
+                f"({i}) {entry.describe()}: {why}."
+                for i, (entry, why) in enumerate(failed, 1))
+        if not failed:
+            return True, None
+        return False, " ".join(f"{entry.describe()}: {why}."
+                               for entry, why in failed).rstrip(".")
+    if clause.disqualifying:
+        found, _ = plain(clause)
+        word = scope_word if isinstance(scope_word, str) else scope_word(clause)
+        return (False, _disqualified_words(clause, word)) if found else (True, None)
+    return plain(clause)
 
 
 # How a failed clause names where it looked ("... recorded this <word>").
@@ -588,13 +869,13 @@ def _outstanding_verdicts(calls: list["RecordedCall"],
     A requirement on verdicts holds only while EVERY one in scope passes: a
     pass on one call must not unlock what another call's failed, or still
     awaited, verdict blocks. Returns the ones not passing now."""
-    if not clause.tools or not all(p.startswith("validate:")
-                                   for p in clause.tools):
+    if not clause.required_calls or not all(
+            p.startswith("validate:") for p in clause.required_calls):
         return []
     current: dict[Any, RecordedCall] = {}
     for i, c in enumerate(calls):
         if c.kind == "validation" and any(fnmatchcase(c.tool, pat)
-                                          for pat in clause.tools):
+                                          for pat in clause.required_calls):
             current[c.args.get("check_id") or i] = c
     return [c for c in current.values() if not c.ok]
 
@@ -620,10 +901,26 @@ def _select(calls: list["RecordedCall"], path: str, select: str
 
 
 def evaluate_clause(calls: list["RecordedCall"], clause: RequireClause,
-                    current_args: dict | None, scope_word: str = "execution"
-                    ) -> tuple[bool, str | None]:
+                    current_args: dict | None, scope_word: str = "execution",
+                    outdated: int = 0) -> tuple[bool, str | None]:
     """Evaluate one prerequisite against a list of recorded calls. `scope_word`
-    only flavors the failure message ("execution" vs "session")."""
+    only flavors the failure message ("execution" vs "session"). `outdated`
+    is how many results of the required call were left out of `calls` as
+    older than the last change (`since: last_mutation`); the refusal then
+    says to look again."""
+    met, detail = _evaluate_clause(calls, clause, current_args, scope_word)
+    if not met and outdated:
+        detail = (f"{detail}. {outdated} earlier result(s) of "
+                  f"{clause.required_calls} no longer count: they were "
+                  "recorded before the last change, and this requirement "
+                  "needs a reading taken since. Call "
+                  f"{' or '.join(clause.required_calls)} again, then retry")
+    return met, detail
+
+
+def _evaluate_clause(calls: list["RecordedCall"], clause: RequireClause,
+                     current_args: dict | None, scope_word: str
+                     ) -> tuple[bool, str | None]:
     outstanding = _outstanding_verdicts(calls, clause)
     if outstanding:
         awaited = sum(1 for c in outstanding if isinstance(c.result, dict)
@@ -632,59 +929,253 @@ def evaluate_clause(calls: list["RecordedCall"], clause: RequireClause,
                               ((len(outstanding) - awaited, "did not pass"),
                                (awaited, "still awaited")) if n)
         return False, (
-            f"of the checks {clause.tools} made this {scope_word}, {states}; "
+            f"of the checks {clause.required_calls} made this {scope_word}, {states}; "
             "every checked call must pass, and a pass on one call does not "
             "cover another")
     matching = [c for c in calls if c.ok and
                 any(fnmatchcase(c.tool, pat) and _right_kind(c, pat)
-                    for pat in clause.tools)]
-    if clause.arg_to_match_return is not None:  # argument must match a return
-        args = current_args or {}
-        if clause.arg_to_match_return not in args:
-            return False, f"this call has no {clause.arg_to_match_return!r} argument to bind"
-        needle = args[clause.arg_to_match_return]
-        observed: list[Any] = []
-        for call in matching:
-            observed.extend(collect_path(call.result, clause.path or ""))
-        if any(_values_equal(needle, v) for v in observed):
-            return True, None
-        # What WAS observed is not said: those are recorded results, and a
-        # result the policy hides from the model must not come back to it
-        # through a refusal. The value the caller sent is its own, and is
-        # shown cut to a sensible length.
-        return False, (
-            f"{clause.arg_to_match_return!r}={digest(needle, 80)} was never observed at "
-            f"{clause.path!r} in any result of {clause.tools} this "
-            f"{scope_word} ({len(observed)} value(s) were observed there); "
-            "only act on entities you have actually inspected"
-        )
+                    for pat in clause.required_calls)]
+    args = current_args or {}
+    for line in clause.all_bindings:
+        if line.gated_call_arg not in args:
+            return False, (f"this call has no {line.gated_call_arg!r} "
+                           "argument to bind")
+    for name in clause.placeholders:
+        if name not in args:
+            return False, (f"this call has no {name!r} argument, which the "
+                           "requirement uses to name a key in the result")
+        if _key_from(args[name]) is None:
+            return False, (f"this call's {name!r} argument names a key in "
+                           "the result, so it must be text or a number")
 
-    if clause.path is not None:  # result_value gate
-        qualifying = 0
-        for call in matching:
-            for value in collect_path(call.result, clause.path):
-                if clause.equals is not None:
-                    if _values_equal(value, clause.equals):
-                        qualifying += 1
-                        break
-                elif clause.contains is not None:
-                    if _value_contains(value, clause.contains):
-                        qualifying += 1
-                        break
-                else:  # bare path = existence
-                    qualifying += 1
-                    break
-        if qualifying >= clause.min_count:
+    lines = [*clause.all_bindings, *clause.all_checks]
+    if not lines:                                             # it was called
+        if len(matching) >= clause.min_count:
             return True, None
-        return False, (f"{qualifying} qualifying result(s) recorded this "
-                       f"{scope_word}, {clause.min_count} required")
+        return False, (f"{len(matching)} prior successful call(s) of "
+                       f"{clause.required_calls} recorded this {scope_word}, "
+                       f"{clause.min_count} required")
 
-    # tool_called gate
-    if len(matching) >= clause.min_count:
+    # EVERY line is judged on the SAME result: a result counts only when all
+    # of them hold on it, so two facts cannot be taken from two results.
+    # Where the clause names a collection, on the same ENTRY of it: a result
+    # counts when one of its entries has every line.
+    # Where a level has `within_that_entry`, the level below is judged
+    # INSIDE the entry that level matched, and nowhere else: an entry
+    # counts when it has its own lines and, within it, an entry that has
+    # the next level's.
+    levels = clause.levels
+    nested = len(levels) > 1
+    lines = [line for level in levels
+             for line in (*level.arg_binding, *level.result_checks)]
+    held = [0] * len(lines)        # per line: how many results it held on
+    qualifying = 0
+    no_collection = 0              # results with no collection where named
+    no_inner: list[Any] = []       # the inner collections a matched entry lacked
+    met_list = False               # a path ran into a list it did not name
+
+    def judge(depth: int, entries: list[Any], first: int,
+              on_some: list[bool]) -> bool:
+        nonlocal met_list
+        level = levels[depth]
+        own = [*level.arg_binding, *level.result_checks]
+        whole = False
+        for entry in entries:
+            verdicts = []
+            for n, line in enumerate(own):
+                ok, listed = _line_holds(line, entry, args)
+                verdicts.append(ok)
+                on_some[first + n] = on_some[first + n] or ok
+                met_list = met_list or listed
+            if not all(verdicts):
+                continue
+            if depth + 1 == len(levels):
+                whole = True
+                continue
+            inner = _entries(entry, levels[depth + 1])
+            if inner is None:
+                no_inner.append(levels[depth + 1].one_entry_of)
+            elif judge(depth + 1, inner, first + len(own), on_some):
+                whole = True
+        return whole
+
+    for call in matching:
+        entries = _entries(call.result, clause)
+        if entries is None:
+            no_collection += 1
+            continue
+        on_some = [False] * len(lines)
+        qualifying += judge(0, entries, 0, on_some)
+        for i, ok in enumerate(on_some):
+            held[i] += ok
+    if qualifying >= clause.min_count:
         return True, None
-    return False, (f"{len(matching)} prior successful call(s) of "
-                   f"{clause.tools} recorded this {scope_word}, "
-                   f"{clause.min_count} required")
+    hint = _collection_hint(clause, lines, met_list, no_collection)
+    if no_inner and not no_collection:
+        hint += (f". {len(no_inner)} matching entr"
+                 f"{'y' if len(no_inner) == 1 else 'ies'} held no list or "
+                 f"dictionary at {path_words(no_inner[0])!r}, where "
+                 "'within_that_entry' expects a collection of entries")
+
+    # What WAS recorded is not said: a result the policy hides from the model
+    # must not come back to it through a refusal. The value the caller sent
+    # is its own, and is shown cut to a sensible length.
+    if len(lines) == 1 and clause.arg_binding and not nested:
+        line = clause.arg_binding[0]
+        observed = sum(
+            len(read_path(entry, line.required_call_result_path)[0])
+            for call in matching
+            for entry in _entries(call.result, clause) or [])
+        return False, (
+            f"{line.gated_call_arg!r}={digest(args[line.gated_call_arg], 80)} "
+            f"was never observed at "
+            f"{path_words(line.required_call_result_path)!r} in "
+            f"any result of {clause.required_calls} this {scope_word} "
+            f"({observed} value(s) were observed there); "
+            "only act on entities you have actually inspected" + hint)
+    if len(lines) == 1 and clause.placeholders and not nested:
+        # which argument filled the path, and that nothing fitting was
+        # there; never what the result held
+        filled = " and ".join(f"{name!r}={digest(args[name], 80)}"
+                              for name in dict.fromkeys(clause.placeholders))
+        return False, (
+            f"at the key named by this call's {filled}, no result of "
+            f"{clause.required_calls} this {scope_word} "
+            f"{lines[0].describe()} ({qualifying} of {clause.min_count} "
+            "required); only act on entities you have actually inspected"
+            + hint)
+    if len(lines) == 1:
+        return False, (f"{qualifying} qualifying result(s) recorded this "
+                       f"{scope_word}, {clause.min_count} required" + hint)
+    each = "; ".join(f"{_line_words(line, args)}: {n} result(s)"
+                     for line, n in zip(lines, held))
+    same = "ENTRY" if clause.in_collection else "result"
+    return False, (
+        f"{qualifying} result(s) of {clause.required_calls} this "
+        f"{scope_word} meet every line of this requirement together, "
+        f"{clause.min_count} required. Taken one at a time: {each}. All of "
+        f"them must hold on the SAME {same}"
+        + (", and the lines under 'within_that_entry' on one entry INSIDE "
+           "the entry the lines above them matched" if nested else "")
+        + hint)
+
+
+def _collection_hint(clause: RequireClause, lines: list, met_list: bool,
+                     no_collection: int) -> str:
+    """What to add to a refusal when the shape of a result, not its values,
+    is why the requirement is unmet. This is a fault in the POLICY, so it
+    names the key that fixes it."""
+    if no_collection:
+        where = ("the result itself" if clause.one_entry_of_result
+                 else f"{path_words(clause.one_entry_of)!r}")
+        return (f". {no_collection} result(s) held no list or dictionary at "
+                f"{where}, where this requirement ('one_entry_of') expects "
+                "a collection of entries")
+    if met_list and (len(lines) > 1 or clause.in_collection):
+        return (". A result held a LIST where this requirement expected one "
+                "value. A model cannot fix this: the policy must name the "
+                "collection, with 'one_entry_of: <path>' (or "
+                "'one_entry_of_result: true' when the result itself is the "
+                "list), so that every line is read inside one entry"
+                + (". A collection inside an entry is named with "
+                   "'within_that_entry: {one_entry_of: <path>, ...}'"
+                   if clause.in_collection else ""))
+    return ""
+
+
+def _comparison_holds(found: tuple[str, Any] | None, values: list[Any],
+                      met_list: bool = False) -> bool:
+    """Whether the values at a path meet the ONE comparison a line of
+    `result_checks`, or an http check's `expect`, makes. A value that is
+    null is still a value: the key was there."""
+    if found is None:                       # a bare path: it is present
+        return bool(values)
+    name, wanted = found
+    if name == "exists":
+        if wanted:
+            return bool(values)
+        # Nothing is there. A path that ran into a list it did not name was
+        # not READ, which is not the same as finding nothing.
+        return not values and not met_list
+    test = _COMPARISONS[name]
+    return any(test(v, wanted) for v in values)
+
+
+def _arg_source_words(source: dict) -> str:
+    if source["kind"] == "rule":
+        return f"rule {source['rule']!r}"
+    return (f"step {source['index']} ({source['step']}) of pattern "
+            f"{source['pattern']!r}")
+
+
+def arg_condition_unmet(key: str, cond: ArgCondition, judged: dict,
+                        shown: dict | None) -> str | None:
+    """Why the arguments of a call do not meet one condition of a rule's
+    `args`, or None when they do. `judged` is what the tool will receive.
+    `shown` is what the model sent and may be told back: None for a value
+    the gate put there itself, which is never repeated."""
+    values, met_list = read_path(judged, key)
+    said = cond.describe(key)
+    if met_list:
+        return (f"the policy asks for {said}, and the call holds a list on "
+                f"the way to `{key}` where one value is expected")
+    found = cond.comparator
+    asks = found is not None or cond.group is not None
+    if not values:
+        if cond.required:
+            return (f"this call has no `{key}` argument, and the policy "
+                    f"requires one" + (f": {said}" if asks else ""))
+        return None
+    if not asks:
+        return None
+    if found == ("exists", False):
+        return f"the policy asks that `{key}` is not sent with this call"
+    if _condition_holds(cond, values):
+        return None
+    if shown is None:
+        return (f"the policy asks for {said}, and the value stratigate "
+                "supplies for it does not meet that")
+    sent, _ = read_path(shown, key)
+    return (f"the policy asks for {said}, and this call sent "
+            f"{digest(sent[0] if sent else values[0], 80)}")
+
+
+def _condition_holds(cond: ArgCondition, values: list[Any]) -> bool:
+    """Whether the value sent for an argument meets a condition: its one
+    comparison, or its group of them."""
+    if cond.group is None:
+        return _comparison_holds(cond.comparator, values)
+    kind, entries = cond.group
+    return (any if kind == "any_of" else all)(
+        _condition_holds(entry, values) for entry in entries)
+
+
+def _line_holds(line: BindingLine | CheckLine, result: Any,
+                args: dict) -> tuple[bool, bool]:
+    """Whether one line of a requires clause holds on one recorded result
+    (or on one entry of it), and whether its path ran into a list. A group
+    of lines is judged on that same result or entry."""
+    if isinstance(line, CheckLine) and line.group is not None:
+        kind, entries = line.group
+        judged = [_line_holds(entry, result, args) for entry in entries]
+        return ((any if kind == "any_of" else all)(ok for ok, _ in judged),
+                any(listed for _, listed in judged))
+    values, met_list = read_path(result, line.required_call_result_path, args)
+    if isinstance(line, BindingLine):
+        needle = args[line.gated_call_arg]
+        return (any(_values_equal(needle, v, line.soft) for v in values),
+                met_list)
+    return _comparison_holds(line.comparator, values, met_list), met_list
+
+
+def _line_words(line: BindingLine | CheckLine, args: dict) -> str:
+    """One line of a clause, for a refusal. It names the path, what the
+    policy wrote and what the caller sent; never a recorded value."""
+    if isinstance(line, BindingLine):
+        return (f"{path_words(line.required_call_result_path)} is this call's "
+                f"{line.gated_call_arg!r}="
+                f"{digest(args[line.gated_call_arg], 80)}")
+    return "the result " + line.describe()
 
 
 @dataclass
@@ -697,25 +1188,59 @@ class BundleAction:
 
 
 @dataclass
+class ApprovalRequest:
+    """One approval a declaration needs. It is asked of the host when the
+    declaration is made, and decided through report_approval."""
+    id: str
+    approval: str                      # the approval's name in the policy
+    status: str = "pending"            # pending | approved | denied | withdrawn
+    # hotl: a reviewer refused it, so it now waits on a person.
+    needs_person: bool = False
+    reviewer_note: str | None = None
+    decided_by: str | None = None      # what the host gave as who decided
+    decided_as: str | None = None      # "human" | "reviewer"
+    decision_note: str | None = None
+
+
+@dataclass
 class ActionBundle:
-    """The calls a model declared for one approval block of its pattern:
-    frozen when declared, shown to the approver, and afterwards only to be
-    triggered as they stand."""
+    """The calls a model declared, for one approval block of its pattern or
+    for one step that is under no approval but has tools whose rules need
+    one: frozen when declared, shown to whoever approves, and afterwards
+    only to be triggered as they stand.
+
+    One declaration can need several approvals (`requests`): the block's
+    own, and one for each declared tool whose rule names an approval the
+    others do not cover. It is approved when every one is, and denied as
+    soon as one is."""
     id: str
     session_id: str
     execution_id: str
     actions: list[BundleAction]
     reason: str = ""
     created_ts: float | None = None
-    approval: str = ""                 # the approval's name in the policy
+    approval: str = ""                 # the approvals it needs, for messages
     first_step: int = 0                # the block: these steps of the pattern
     last_step: int = 0
+    # Declared for ONE step that is under no approval: it holds only the
+    # calls whose tools need one, and the step's other tools run undeclared.
+    plain_step: bool = False
+    requests: list[ApprovalRequest] = field(default_factory=list)
     status: str = "pending"            # pending | approved | denied
     decided_by: str | None = None
     decision_note: str | None = None
 
     def pending(self) -> list[BundleAction]:
         return [a for a in self.actions if not a.consumed and not a.reserved]
+
+    def settle(self) -> None:
+        """Work out the declaration's state from its requests'."""
+        if any(r.status == "denied" for r in self.requests):
+            self.status = "denied"
+        elif all(r.status == "approved" for r in self.requests):
+            self.status = "approved"       # also when it needed none
+        else:
+            self.status = "pending"
 
 
 @dataclass
@@ -728,7 +1253,7 @@ class SessionState:
     # None = a pre-versioning session; it follows the current policy.
     policy_version_id: str | None = None
     executions: list[ExecutionState] = field(default_factory=list)
-    # Superflow position (dev-note 0006); superflow None = a plain session.
+    # Superflow position; superflow None = a plain session.
     # stage_seq numbers each stage VISIT, so "this stage" means this visit.
     superflow: str | None = None
     stage: str | None = None
@@ -861,6 +1386,10 @@ class Engine:
         # Per-session alias maps: session_id -> {token: real_value}, for
         # redact_result aliasing (the LLM holds the token; we map it back).
         self._aliases: dict[str, dict[str, Any]] = {}
+        # Per session: the key its stand-in tokens are made with, and for
+        # each token the (tool pattern, argument path) pairs that redeem it.
+        self._alias_keys: dict[str, bytes] = {}
+        self._alias_redeem: dict[str, dict[str, set[tuple[str, str]]]] = {}
         # Per-session declared action bundles (PLAN.md §16).
         self._bundles: dict[str, list[ActionBundle]] = {}
         # Every call admitted and not yet settled, by its id. Gated calls
@@ -928,6 +1457,14 @@ class Engine:
             "reason": b.reason, "created_ts": b.created_ts,
             "approval": b.approval, "status": b.status,
             "steps": [b.first_step + 1, b.last_step + 1],
+            "plain_step": b.plain_step,
+            "requests": [{"id": r.id, "approval": r.approval,
+                          "status": r.status, "needs_person": r.needs_person,
+                          "reviewer_note": r.reviewer_note,
+                          "decided_by": r.decided_by,
+                          "decided_as": r.decided_as,
+                          "decision_note": r.decision_note}
+                         for r in b.requests],
             "decided_by": b.decided_by, "decision_note": b.decision_note,
             "actions": [{"tool": a.tool, "args": _snapshot(a.args),
                          "consumed": a.consumed} for a in b.actions]})
@@ -1030,7 +1567,14 @@ class Engine:
                            "patterns": len(pol.patterns),
                            "rules": len(pol.rules)},
                           reason)
-        return {"version_id": vid, "changed": changed, "previous": previous}
+        out = {"version_id": vid, "changed": changed, "previous": previous}
+        # What the policy's author is probably not expecting: a step whose
+        # condition on an argument reaches outside a rule's. The policy is
+        # in force all the same; a step cannot widen a rule.
+        warnings = [f"{where}: {text}" for where, text in pol.step_arg_findings()]
+        if warnings:
+            out["warnings"] = warnings
+        return out
 
     # ---- ad-hoc plans: ask what a plan may contain, then submit one ------ #
 
@@ -1096,11 +1640,15 @@ class Engine:
         calls: dict[str, Any] = {"type": "integer", "minimum": 1}
         if cfg.max_calls_per_step is not None:
             calls["maximum"] = cfg.max_calls_per_step
-        schema = {
-            "$schema": "https://json-schema.org/draft/2020-12/schema",
-            "title": "The steps of a plan",
-            "type": "array", "minItems": 1, "maxItems": cfg.max_steps,
-            "items": {
+        # The tools a plan may use whose calls need approval. Known exactly
+        # when the host has listed its tools; otherwise the rules that name
+        # an approval, by their keys.
+        if tools is not None:
+            protected = [t for t in tools if pol.approvals_on(t)]
+        else:
+            protected = sorted(k for k, rule in pol.rules.items()
+                               if rule.approval is not None)
+        step_schema = {
                 "type": "object", "additionalProperties": False,
                 "required": ["tools"],
                 "properties": {
@@ -1119,7 +1667,22 @@ class Engine:
                     "max_calls": {**calls,
                                   "description": "the most calls the step allows"},
                 },
-            },
+        }
+        entries: list[dict] = [step_schema]
+        if protected:
+            entries.append({
+                "type": "object", "additionalProperties": False,
+                "required": ["approve_together"],
+                "description": "consecutive steps declared and approved as "
+                               "one; see rules.approval",
+                "properties": {"approve_together": {
+                    "type": "array", "minItems": 1, "items": step_schema}},
+            })
+        schema = {
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "title": "The steps of a plan",
+            "type": "array", "minItems": 1, "maxItems": cfg.max_steps,
+            "items": entries[0] if len(entries) == 1 else {"oneOf": entries},
         }
         version = session.policy_version_id or self.policy_version_id
         self._control("plan_schema", {"policy_version": version}, None,
@@ -1149,6 +1712,8 @@ class Engine:
                 "steps_run_in_order": True,
                 "requirements": "set by the policy's rules on each tool; a "
                                 "plan states none",
+                **({"approval": plan_approval_guide(protected)}
+                   if protected else {}),
             },
             "next_call": next_call(
                 "submit_plan", session_id=session_id,
@@ -1526,7 +2091,7 @@ class Engine:
             if spec.send.tool:
                 body["tool"] = ctx.tool
             if spec.send.args:
-                shown = self.visible_args(ctx.tool, ctx.forward_args)
+                shown = self.visible_args(ctx.tool, ctx.forward_args, ex.session_id)
                 body["args"] = (shown if spec.send.args is True else
                                 {k: v for k, v in shown.items()
                                  if k in spec.send.args})
@@ -1585,19 +2150,24 @@ class Engine:
     @staticmethod
     def _expect_met(reply: Any, expect: Any) -> tuple[bool, str | None]:
         values = collect_path(reply, expect.path)
+        found = expect.comparator
+        if _comparison_holds(found, values):
+            return True, None
+        if found == ("exists", False):
+            return False, f"the reply has something at {expect.path!r}"
         if not values:
             return False, f"the reply has nothing at {expect.path!r}"
-        if expect.equals is not None:
-            if any(_values_equal(v, expect.equals) for v in values):
-                return True, None
+        name, wanted = found
+        if name in ("has_item", "has_text"):
+            what = "item" if name == "has_item" else "text"
+            return False, (f"the reply's {expect.path} does not have the "
+                           f"{what} {wanted!r}")
+        if name in ("equals", "soft_equals"):
             return False, (f"the reply's {expect.path} is "
-                           f"{digest(values[0], 80)}, not {expect.equals!r}")
-        if expect.contains is not None:
-            if any(_value_contains(v, expect.contains) for v in values):
-                return True, None
-            return False, (f"the reply's {expect.path} does not contain "
-                           f"{expect.contains!r}")
-        return True, None
+                           f"{digest(values[0], 80)}, not {wanted!r}")
+        return False, (f"the reply's {expect.path} is "
+                       f"{digest(values[0], 80)}, which does not meet "
+                       f"'{name}: {wanted!r}'")
 
     def report_check(self, check_id: str, outcome: str, result: Any = None,
                      error: str | None = None) -> dict:
@@ -2439,6 +3009,13 @@ class Engine:
                          "by calling recount.",
             "allowed_now": self._allowed_now(ex),
         }
+        declaring = self._needs_declaring(pattern, pol)
+        if declaring:
+            out["needs_declaring"] = declaring
+            out["directive"] += (
+                " Some of this needs approval (see needs_declaring): declare "
+                "those calls with declare_actions, with their exact "
+                "arguments, before making them.")
         if plan_warnings:
             # The plan was accepted; these are things about it worth knowing.
             out["plan_warnings"] = [{"code": w.code, "message": w.message}
@@ -2458,7 +3035,48 @@ class Engine:
             out["transitions"] = transitions
         return out
 
-    # ------------------------------------------------- nested loops (0006)
+    @staticmethod
+    def _needs_declaring(pattern: PatternDef, pol: Policy) -> list[dict]:
+        """Which steps of a pattern or plan will need a declaration, and
+        what kind: a block (everything in it is declared, once, before its
+        first step) or a single step (only the calls of the tools named)."""
+        out: list[dict] = []
+        seen: set[int] = set()
+        for j, step in enumerate(pattern.steps):
+            if step.loop is not None:
+                continue
+            block = pattern.block_at(j)
+            if block is not None:
+                name, first, last = block
+                if first in seen:
+                    continue
+                seen.add(first)
+                entry: dict[str, Any] = {
+                    "steps": [first + 1, last + 1],
+                    "names": [pattern.steps[k].label(k)
+                              for k in range(first, last + 1)],
+                    "declare": "every call in these steps, in one "
+                               "declaration, before the first of them",
+                }
+                if name is not None:
+                    entry["approval"] = name
+                else:
+                    entry["approve_together"] = step.together
+                out.append(entry)
+                continue
+            protected = [t for t in step.tools
+                         if not any(ch in t for ch in "*?[")
+                         and pol.approvals_on(t)]
+            if protected:
+                out.append({
+                    "steps": [j + 1, j + 1], "names": [step.label(j)],
+                    "tools": protected,
+                    "declare": "every call of these tools in this step, in "
+                               "one declaration; the step's other tools "
+                               "are called directly"})
+        return out
+
+    # ------------------------------------------------------- nested loops
 
     def _loop_parent(self, session: SessionState,
                      parent_execution_id: str | None) -> ExecutionState | None:
@@ -2611,7 +3229,7 @@ class Engine:
                              "every recounted iteration")
         return out
 
-    # --------------------------------------------------- superflows (0006)
+    # --------------------------------------------------------- superflows
 
     def _flow(self, session: SessionState,
               pol: Policy) -> tuple[SuperflowDef, StageDef] | None:
@@ -2787,11 +3405,17 @@ class Engine:
         if counted < effective_min:
             return False, (f"{counted} of {effective_min} required iteration(s) "
                            "counted"), effective_min
+        def stage_scope(leaf: RequireClause) -> str:
+            return leaf.scope if leaf.scope in ("cycle", "session") else "stage"
+
+        def over_the_stage(leaf: RequireClause) -> tuple[bool, str | None]:
+            scope = stage_scope(leaf)
+            calls, outdated = self._recent_enough(
+                session, self._position_calls(session, scope), leaf)
+            return evaluate_clause(calls, leaf, None, scope, outdated)
+
         for clause in stage.complete_when:
-            scope = clause.scope if clause.scope in ("cycle", "session") \
-                else "stage"
-            ok, detail = evaluate_clause(
-                self._position_calls(session, scope), clause, None, scope)
+            ok, detail = judge_clause(clause, over_the_stage, stage_scope)
             if not ok:
                 return False, (f"complete_when needs {clause.describe()}: "
                                f"{detail}"), effective_min
@@ -2893,11 +3517,13 @@ class Engine:
     @_linkable('declare_actions')
     def declare_actions(self, execution_id: str, actions: list[dict],
                         reason: str) -> dict:
-        """Declare the calls for the next approval block of the execution's
-        pattern. The arguments are fixed now, and the host is handed an
-        approval request showing them (on the reply's `.due`). Once the host
-        reports the approval, the model may only TRIGGER these calls: it
-        cannot change their arguments."""
+        """Declare calls that need approval before they run: every call for
+        the next approval block of the execution's pattern, or the calls of
+        one step whose tools need approval by a rule. The arguments are fixed
+        now, and the host is handed one approval request for each approval
+        the declaration needs (on the reply's `.due`). Once the host has
+        reported every one approved, the model may only TRIGGER these calls:
+        it cannot change their arguments."""
         ex = self._executions.get(execution_id)
         if ex is None or ex.status != "active":
             raise refuse("UNKNOWN_EXECUTION",
@@ -2924,145 +3550,475 @@ class Engine:
                          f"the approval {awaited[0].approval!r} asked for in "
                          "this execution has not been decided yet",
                          hint="wait for the decision before declaring more")
+
+        # ---- what is being declared for: the first block or step ahead
+        # that one of these calls belongs to ------------------------------- #
+        names = [a["tool"] for a in actions]
         declared = {b.first_step for b in held}
-        block = None
+        target: tuple[str | None, int, int, bool] | None = None
+        fallback: tuple[str | None, int, int, bool] | None = None
+        taken: int | None = None        # a step these calls belong to that
+        seen: set[int] = set()          # has had its one declaration
         for j in range(ex.current_step, len(steps)):
             found = ex.pattern.block_at(j)
-            if found is not None and found[1] not in declared:
-                block = found
-                break
-        if block is None:
+            if found is not None:
+                name, first, last = found
+                if first in seen:
+                    continue
+                seen.add(first)
+                if first in declared:
+                    continue
+                candidate = (name, first, last, False)
+                fallback = fallback or candidate
+                if any(step.matches(t) for step in steps[first:last + 1]
+                       for t in names):
+                    target = candidate
+                    break
+                continue
+            if steps[j].loop is not None:
+                continue
+            if not any(steps[j].matches(t) and pol.approvals_on(t)
+                       for t in names):
+                continue
+            if j in declared:
+                taken = j if taken is None else taken
+                continue
+            target = (None, j, j, True)
+            break
+        if target is None and taken is not None:
+            raise refuse(
+                "ALREADY_DECLARED",
+                f"step {taken + 1} ({steps[taken].label(taken)}) has had its "
+                "declaration: a step is declared for once, with every call "
+                "that needs approval in it",
+                hint="recount this execution and start again to make "
+                     "further calls that need approval")
+        target = target or fallback
+        if target is None:
             raise refuse(
                 "NO_APPROVAL_BLOCK",
-                f"the pattern {ex.pattern.name!r} has no step ahead that is "
-                "under an approval and not yet declared for",
+                f"the pattern {ex.pattern.name!r} has nothing ahead that "
+                "these calls need declaring for: no step under an approval "
+                "not yet declared for, and no step where one of these tools "
+                "needs approval",
                 hint="call the tools of the current step directly",
                 allowed_now=self._allowed_now(ex))
-        name, first, last = block
-        spec = pol.approvals.get(name)
-        most = spec.max_actions if spec is not None else 8
-        if len(actions) > most:
-            raise refuse("BUNDLE_SIZE",
-                         f"the approval {name!r} takes at most {most} "
-                         f"actions; got {len(actions)}")
+        name, first, last, plain = target
         covered = steps[first:last + 1]
+        where = (f"step {first + 1} ({steps[first].label(first)})" if plain
+                 else f"the approval {name!r}" if name is not None
+                 else f"the group of steps {first + 1} to {last + 1}")
         parsed: list[BundleAction] = []
+        discarded: list[str] = []
         for a in actions:
             canonical = a["tool"]
             if not any(step.matches(canonical) for step in covered):
                 raise refuse(
                     "TOOL_NOT_BUNDLEABLE",
-                    f"{canonical} is not a tool of the steps the approval "
-                    f"{name!r} covers",
+                    f"{canonical} is not a tool of " + (
+                        where if plain else f"the steps {where} covers"),
                     allow=sorted({t for step in covered for t in step.tools}))
             if self.classify(canonical, pol) != "gated":
                 raise refuse("TOOL_NOT_BUNDLEABLE",
                              f"{canonical} is not a gated tool; only gated tools "
                              "can be declared")
-            parsed.append(BundleAction(tool=canonical,
-                                       args=_own(dict(a.get("args") or {}))))
+            if plain and not pol.approvals_on(canonical):
+                raise refuse(
+                    "TOOL_NOT_BUNDLEABLE",
+                    f"{canonical} needs no approval and {where} is under "
+                    "none, so there is nothing to declare it for",
+                    hint="leave it out of the declaration and call it "
+                         "directly")
+            # What the gate manages is never the model's to supply: a hidden
+            # or injected argument is dropped HERE, so what is frozen is what
+            # the approver is shown, and nothing else is put back later.
+            hidden = self.hidden_params_for(canonical, pol)
+            given = _own(dict(a.get("args") or {}))
+            discarded.extend(f"{canonical}.{k}" for k in given if k in hidden)
+            kept = {k: v for k, v in given.items() if k not in hidden}
+            # A call the policy would refuse for its arguments is refused
+            # NOW, before anyone is asked to approve it.
+            # It is held to the rules, and to the step it would run in: where
+            # more than one covered step takes the tool, to one of them.
+            tried = [self._args_unmet(
+                         ex.session_id, canonical, kept, pol,
+                         step=({"kind": "step", "pattern": ex.pattern.name,
+                                "step": s.label(j), "index": j + 1}, s))
+                     for j, s in enumerate(steps)
+                     if s in covered and s.matches(canonical)]
+            unmet_args = [] if any(not u for u in tried) else (
+                tried[0] if tried else
+                self._args_unmet(ex.session_id, canonical, kept, pol))
+            if unmet_args:
+                first = unmet_args[0]
+                raise refuse(
+                    "ARG_CONDITION_UNMET",
+                    f"{canonical} cannot be declared with these arguments: "
+                    f"{first['detail']} ({_arg_source_words(first['source'])})"
+                    + (f". {first['note']}" if first.get("note") else ""),
+                    hint="declare the call with arguments the policy "
+                         "allows; nothing was declared, and nobody has been "
+                         "asked to approve anything",
+                    source=first["source"], unmet=unmet_args)
+            parsed.append(BundleAction(tool=canonical, args=kept))
+
+        # ---- the approvals this declaration needs --------------------------- #
+        needed = pol.approvals_needed(name, [a.tool for a in parsed])
+        if name is not None:
+            spec = pol.approvals.get(name)
+            most = spec.max_actions if spec is not None else 8
+            if len(parsed) > most:
+                raise refuse("BUNDLE_SIZE",
+                             f"the approval {name!r} takes at most {most} "
+                             f"actions; got {len(parsed)}")
+        # Which declared calls each approval is for. The block's own covers
+        # them all; a rule's covers the calls of the tools that name it.
+        brought: dict[str, list[int]] = {}
+        for n, a in enumerate(parsed):
+            for _wanted, accepted in pol.approvals_on(a.tool):
+                met_by = next(x for x in needed if x in accepted)
+                if met_by != name and n not in brought.setdefault(met_by, []):
+                    brought[met_by].append(n)
+        for approval, mine in brought.items():
+            spec = pol.approvals.get(approval)
+            most = spec.max_actions if spec is not None else 8
+            if len(mine) > most:
+                raise refuse("BUNDLE_SIZE",
+                             f"the approval {approval!r} takes at most {most} "
+                             f"actions; {len(mine)} of the declared calls "
+                             "need it")
         unmet = [k for k in range(ex.current_step, first)
                  if ex.step_call_count(k) < steps[k].min_calls]
         if unmet:
             k = unmet[0]
             raise refuse(
                 "STEP_UNMET",
-                f"the approval {name!r} covers step {first + 1} "
+                f"this is declared for step {first + 1} "
                 f"({steps[first].label(first)}), but step {k + 1} "
                 f"({steps[k].label(k)}) still needs {self._step_need(ex, k)}",
                 hint="finish the earlier steps, then declare",
                 allowed_now=self._allowed_now(ex))
+
         bundle_ids = {b.id for held_ in self._bundles.values() for b in held_}
         bundle = ActionBundle(id=self._unique_id("bundle", bundle_ids, "bundle"),
                               session_id=ex.session_id,
                               execution_id=execution_id, actions=parsed, reason=reason,
-                              created_ts=self._clock(), approval=name,
-                              first_step=first, last_step=last)
+                              created_ts=self._clock(),
+                              approval=", ".join(needed),
+                              first_step=first, last_step=last,
+                              plain_step=plain)
+        bundle.requests = [ApprovalRequest(id=f"{bundle.id}.{n}", approval=approval)
+                           for n, approval in enumerate(needed, start=1)]
+        bundle.settle()                  # approved at once if it needs none
         self._bundles.setdefault(ex.session_id, []).append(bundle)
         self._save_bundle(bundle)
         frozen = [{"tool": a.tool, "args": _own(a.args)} for a in parsed]
         self._control("declare_actions",
-                      {"bundle": bundle.id, "approval": name, "actions": frozen},
+                      {"bundle": bundle.id, "approvals": list(needed),
+                       "actions": frozen},
                       reason, session_id=ex.session_id, execution_id=execution_id)
-        # The request, as the approver is to see it: what the model may see,
-        # and no more.
+        # The request, as whoever approves is to see it: what the model may
+        # see, and no more. Every approver gets the whole declaration, with
+        # the calls their approval is for marked.
         session = self._sessions.get(ex.session_id)
-        request = _own({
-            "approval": name,
-            "description": spec.description if spec is not None else "",
-            "expires": spec.expires if spec is not None else None,
-            "session_goal": session.goal if session else None,
-            "pattern": ex.pattern.name,
-            "intent": ex.intent,
-            "reason": reason,
-            "steps": [step.label(first + n) for n, step in enumerate(covered)],
-            "actions": [{"tool": a.tool,
-                         "args": self.visible_args(a.tool, a.args)}
-                        for a in parsed],
-            "calls_so_far": [
-                {"tool": c.tool,
-                 "args": self.visible_args(c.tool, c.args),
-                 "result": self.visible_result(ex.session_id, c.tool, c.result)}
-                for c in ex.successful_calls() if c.kind == "gated"],
-        })
-        due = DueCall(id=bundle.id, linkage=name, trigger="declare_actions",
-                      kind="approval", arguments=request,
-                      session_id=ex.session_id, execution_id=ex.id)
-        self._approvals_due[bundle.id] = due
-        self._due_now.append(due)
-        self._log_call(
-            tool=f"approval:{name}", kind="approval", ok=False,
-            session_id=ex.session_id, execution_id=ex.id, step_index=first,
-            args={"bundle": bundle.id}, reason="approval asked for",
-            result={"verdict": "pending"})
-        return {
+        shown = [{"tool": a.tool, "args": self.visible_args(a.tool, a.args, ex.session_id)}
+                 for a in parsed]
+        so_far = [
+            {"tool": c.tool,
+             "args": self.visible_args(c.tool, c.args, ex.session_id),
+             "result": self.visible_result(ex.session_id, c.tool, c.result)}
+            for c in ex.successful_calls() if c.kind == "gated"]
+        warnings = self._declaration_warnings(ex, pol, first, covered, parsed)
+        for request in bundle.requests:
+            spec = pol.approvals.get(request.approval)
+            mine = (set(range(len(parsed))) if request.approval == name
+                    else set(brought.get(request.approval, [])))
+            document = _own({
+                "approval": request.approval,
+                "request_id": request.id,
+                "bundle_id": bundle.id,
+                "description": spec.description if spec is not None else "",
+                "expires": spec.expires if spec is not None else None,
+                "mode": pol.approval_mode,
+                "also_needs": [r.approval for r in bundle.requests
+                               if r is not request],
+                "session_goal": session.goal if session else None,
+                "pattern": ex.pattern.name,
+                "plan": ([step.render(n) for n, step in enumerate(steps)]
+                         if ex.adhoc else None),
+                "intent": ex.intent,
+                "reason": reason,
+                "steps": [step.label(first + n)
+                          for n, step in enumerate(covered)],
+                "actions": [{**action, "for_this_approval": n in mine}
+                            for n, action in enumerate(shown)],
+                # Declared calls the gate would refuse as things stand, or
+                # that will need a new reading before they run. Empty when
+                # every requirement is met now and will still be.
+                "warnings": [{k: v for k, v in w.items() if k != "what_to_do"}
+                             for w in warnings],
+                # What can still be called WITHOUT this approval while the
+                # approved calls run: tools an earlier step keeps callable
+                # (readings; none of them changes anything).
+                "callable_without_approval": sorted(
+                    {tool for step in steps[:first]
+                     for tool in step.stays_callable}),
+                "calls_so_far": so_far,
+            })
+            due = DueCall(id=request.id, linkage=request.approval,
+                          trigger="declare_actions", kind="approval",
+                          arguments=document,
+                          session_id=ex.session_id, execution_id=ex.id)
+            self._approvals_due[request.id] = due
+            self._due_now.append(due)
+            self._log_call(
+                tool=f"approval:{request.approval}", kind="approval", ok=False,
+                session_id=ex.session_id, execution_id=ex.id, step_index=first,
+                args={"bundle": bundle.id, "request": request.id},
+                reason="approval asked for",
+                result={"verdict": "pending"})
+        out = {
             "bundle_id": bundle.id,
-            "approval": name,
+            "approval": bundle.approval,
+            "approvals": [{"request_id": r.id, "approval": r.approval}
+                          for r in bundle.requests],
             "declared_actions": frozen,
-            "status": "declared: awaiting approval",
+            "status": ("declared: awaiting approval" if bundle.requests
+                       else "declared: no approval needed"),
             "directive": "These actions and their args are now FROZEN, and "
-                         "the approver is shown this exact list. Until the "
-                         "approval is decided, no tool call is let through "
-                         "in this execution. Once approved, TRIGGER each "
-                         "action by calling its tool: your args at trigger "
-                         "time are ignored; the declared args are used.",
+                         "whoever approves is shown this exact list. "
+                         + ("Until every approval is decided, no tool call "
+                            "is let through in this execution. Once "
+                            "approved, " if bundle.requests else
+                            "None of them needs approval, so ")
+                         + "TRIGGER each action by calling its tool: your "
+                           "args at trigger time are ignored; the declared "
+                           "args are used.",
         }
+        if discarded:
+            out["discarded_args"] = discarded
+            out["warning"] = ("you supplied argument(s) the gateway manages "
+                              "server-side; they were dropped from the "
+                              "declaration and are not what was approved")
+        if warnings:
+            now = sum(1 for w in warnings if w["kind"] == "unmet_now")
+            later = len(warnings) - now
+            said = " and ".join(part for part in (
+                f"{now} declared call(s) would be refused as things stand"
+                if now else "",
+                f"{later} will need a new reading before they can run"
+                if later else "") if part)
+            out["requirement_warnings"] = warnings
+            out["warning"] = ". ".join(part for part in (
+                out.get("warning", ""),
+                f"{said[0].upper()}{said[1:]}: see `requirement_warnings`, "
+                "each with `what_to_do`. The declaration stands, and whoever "
+                "approves is shown the same warnings. An approval does not "
+                "waive a requirement") if part)
+        return out
 
-    def report_approval(self, bundle_id: str, approved: bool, by: str = "",
-                        note: str = "") -> dict:
-        """The host gives back the decision on an approval request. A
-        request that lapsed, or that could not be put to anybody, is
-        reported as not approved."""
+    def _declaration_warnings(self, ex: ExecutionState, pol: Policy,
+                              first: int, covered: list,
+                              parsed: list[BundleAction]) -> list[dict]:
+        """What whoever approves should know before deciding: which declared
+        calls the gate would REFUSE as things stand, and which will need a
+        new reading once an earlier declared call has run.
+
+        A declaration is not refused for either. A requirement is judged
+        when the call is made, and may be unmet now and met by then (an
+        earlier call of the same declaration, or a reading taken after the
+        approval). So this warns, and the check at the call stays as it is.
+
+        Nothing here shows a recorded value: the wording is a refusal's."""
+        steps = ex.pattern.steps
+        out: list[dict] = []
+        for n, action in enumerate(parsed):
+            at = first + next(k for k, step in enumerate(covered)
+                              if step.matches(action.tool))
+            # (an ordinary clause only: what a group or a disqualifying
+            # clause will say is judged when the call is made)
+            clauses = [("the step " + repr(steps[at].label(at)), c)
+                       for c in steps[at].requires if c.is_plain]
+            for key, rule in pol.rules_for(action.tool):
+                clauses.extend((f"the rule on {key!r}", c)
+                               for c in rule.requires if c.is_plain)
+            shown = self.visible_args(action.tool, action.args, ex.session_id)
+            call = f"call {n + 1} of this declaration, {action.tool}({digest(shown, 120)})"
+            for origin, clause in clauses:
+                needs = " or ".join(clause.required_calls)
+                where = (" within this execution"
+                         if clause.scope == "execution" else "")
+                earlier = [(m, a.tool) for m, a in enumerate(parsed[:n])
+                           if any(fnmatchcase(a.tool, pat)
+                                  for pat in clause.required_calls)]
+                met, detail = self._clause_satisfied(ex, clause, action.args)
+                if not met:
+                    if earlier:
+                        m, tool = earlier[0]
+                        outlook = (
+                            f"It may come to be met by call {m + 1} of this "
+                            f"declaration ({tool}), which is listed before "
+                            "it; that depends on what that call returns.")
+                        to_do = (f"trigger call {m + 1} ({tool}) first; if "
+                                 "its result meets the requirement, this "
+                                 "call can then run")
+                    else:
+                        outlook = (
+                            "It can still be met if the model makes a "
+                            f"qualifying call of {needs} after the approval "
+                            "is decided and before this call. If nothing "
+                            "changes, this call will not run.")
+                        to_do = (f"make a qualifying call of {needs} before "
+                                 "triggering this call. No call is let "
+                                 "through while the approval is awaited, so "
+                                 "that is after the decision, and only if "
+                                 "the pattern still allows it then")
+                    out.append({
+                        "kind": "unmet_now", "action": n + 1,
+                        "tool": action.tool, "args": shown,
+                        "requires": clause.describe(), "detail": detail,
+                        "message": (
+                            f"{call.capitalize()}, would be REFUSED if it "
+                            f"were made now. The policy ({origin}) lets it "
+                            f"run only after {clause.describe()}{where}. "
+                            f"Against what is recorded so far: {detail}. "
+                            "Approving does not waive this: the requirement "
+                            "is checked again when the call is made, and the "
+                            f"call runs only if it is met then. {outlook}"),
+                        "what_to_do": to_do})
+                    continue
+                if clause.since != "last_mutation":
+                    continue
+                changing = next(
+                    ((m, a.tool) for m, a in enumerate(parsed[:n])
+                     if pol.is_mutating(a.tool) and any(
+                         pol.outdates(a.tool, pat)
+                         for pat in clause.required_calls)), None)
+                if changing is None:
+                    continue
+                m, tool = changing
+                out.append({
+                    "kind": "outdated_by_an_earlier_call", "action": n + 1,
+                    "tool": action.tool, "args": shown,
+                    "requires": clause.describe(),
+                    "message": (
+                        f"{call.capitalize()}, meets its requirements now, "
+                        f"and will stop meeting one once call {m + 1} "
+                        f"({tool}) has run. The policy ({origin}) lets it "
+                        f"run only after {clause.describe()}{where}, and "
+                        f"{tool} changes what that reading describes. "
+                        f"Between the two the model has to call {needs} "
+                        "again, and the new result has to meet the "
+                        "requirement; until then this call is refused. "
+                        "What is approved here is the call and its "
+                        "arguments, not that reading."),
+                    "what_to_do": (
+                        f"after call {m + 1} ({tool}) has run, call {needs} "
+                        "again before triggering this call")})
+        return out
+
+    def report_approval(self, request_id: str, approved: bool, by: str = "",
+                        note: str = "", who: str = "human") -> dict:
+        """The host gives back a decision on one approval request (the id of
+        a due call of kind "approval"). `who` says what kind of decider it
+        was: "human", a person, or "reviewer", something else the host lets
+        review (another model, say). The policy's `approval_mode` decides
+        what a reviewer's word is worth.
+
+        A request that lapsed, or that could not be put to anybody, is
+        reported as not approved, by a person."""
         if not isinstance(approved, bool):
             raise HostError("report_approval: approved is True or False, "
                             f"not {type(approved).__name__}")
-        if bundle_id not in self._approvals_due:
-            raise HostError(
-                f"no approval {bundle_id!r} is awaited on this engine: it "
-                "was already decided, or was never asked for")
-        return self._report_approval(bundle_id, approved, str(by or ""),
-                                     str(note or ""))
+        if who not in ("human", "reviewer"):
+            raise HostError('report_approval: who is "human" or "reviewer", '
+                            f"not {who!r}")
+        if request_id not in self._approvals_due:
+            # A declaration that needs ONE approval may be decided by its own
+            # id: there is nothing else it could mean.
+            bundle = next((b for held in self._bundles.values() for b in held
+                           if b.id == request_id), None)
+            if bundle is not None and len(bundle.requests) > 1:
+                raise HostError(
+                    f"the declaration {request_id!r} needs "
+                    f"{len(bundle.requests)} approvals; report each by its "
+                    f"own request id: {[r.id for r in bundle.requests]}")
+            if bundle is not None and len(bundle.requests) == 1 \
+                    and bundle.requests[0].id in self._approvals_due:
+                request_id = bundle.requests[0].id
+            else:
+                raise HostError(
+                    f"no approval {request_id!r} is awaited on this engine: "
+                    "it was already decided or withdrawn, or was never "
+                    "asked for")
+        return self._report_approval(request_id, approved, str(by or ""),
+                                     str(note or ""), who)
 
     @_transition
-    def _report_approval(self, bundle_id: str, approved: bool, by: str,
-                         note: str) -> dict:
-        due = self._approvals_due[bundle_id]
+    def _report_approval(self, request_id: str, approved: bool, by: str,
+                         note: str, who: str) -> dict:
+        due = self._approvals_due[request_id]
         bundle = next(b for b in self._bundles.get(due.session_id, [])
-                      if b.id == bundle_id)
-        bundle.status = "approved" if approved else "denied"
-        bundle.decided_by = by or None
-        bundle.decision_note = note or None
+                      if any(r.id == request_id for r in b.requests))
+        request = next(r for r in bundle.requests if r.id == request_id)
+        mode = self.policy_for(self._sessions.get(bundle.session_id)).approval_mode
+
+        def record(ok: bool, verdict: str, reason: str) -> None:
+            self._log_call(
+                tool=f"approval:{request.approval}", kind="approval", ok=ok,
+                session_id=bundle.session_id, execution_id=bundle.execution_id,
+                step_index=bundle.first_step,
+                args={"bundle": bundle.id, "request": request.id,
+                      "by": by or None, "who": who},
+                reason=reason + (f": {note}" if note else ""),
+                result={"verdict": verdict})
+
+        out = {"request_id": request.id, "bundle_id": bundle.id,
+               "approval": request.approval}
+        if who == "reviewer":
+            if mode == "hitl" or request.needs_person:
+                message = (
+                    "this request is waiting on a person: a reviewer has "
+                    "already refused it" if request.needs_person else
+                    "this policy keeps a person in the loop (approval_mode: "
+                    "hitl): a reviewer's decision is not taken")
+                record(False, "pending", f"a reviewer's decision was not "
+                                         f"taken ({mode})")
+                return {**out, "verdict": "refused", "message": message}
+            if not approved:
+                # A person on the loop: what the reviewer will not approve
+                # goes to a person, who has the last word.
+                request.needs_person = True
+                request.reviewer_note = note or None
+                self._save_bundle(bundle)
+                record(False, "pending",
+                       "a reviewer refused it; it now waits on a person")
+                return {**out, "verdict": "needs_person"}
+
+        request.status = "approved" if approved else "denied"
+        request.decided_by = by or None
+        request.decided_as = who
+        request.decision_note = note or None
+        del self._approvals_due[request_id]
+        record(approved, request.status, f"approval {request.status} by a {who}")
+        withdrawn: list[str] = []
+        if not approved:
+            # One refusal closes the declaration: the others are not needed.
+            for other in bundle.requests:
+                if other.status == "pending":
+                    other.status = "withdrawn"
+                    self._approvals_due.pop(other.id, None)
+                    withdrawn.append(other.id)
+            bundle.decided_by = by or None
+            bundle.decision_note = note or None
+        bundle.settle()
+        if bundle.status == "approved":
+            bundle.decided_by = by or None
         self._save_bundle(bundle)
-        self._log_call(
-            tool=f"approval:{bundle.approval}", kind="approval", ok=approved,
-            session_id=bundle.session_id, execution_id=bundle.execution_id,
-            step_index=bundle.first_step,
-            args={"bundle": bundle.id, "by": by or None},
-            reason=f"approval {bundle.status}" + (f": {note}" if note else ""),
-            result={"verdict": bundle.status})
-        del self._approvals_due[bundle_id]
-        return {"bundle_id": bundle.id, "approval": bundle.approval,
-                "verdict": bundle.status}
+        out.update(verdict=request.status, bundle=bundle.status)
+        if withdrawn:
+            out["withdrawn"] = withdrawn
+        return out
 
     @_transition
     def prepare_wait(self, execution_id: str, reason: str,
@@ -3099,8 +4055,9 @@ class Engine:
                 return a, None
         mine = [a for a in bundle.actions if a.tool == tool]
         if not mine:
-            return None, (f"{tool} was not among the calls declared for the "
-                          f"approval {bundle.approval!r}")
+            return None, (f"{tool} was not among the calls declared "
+                          + (f"for the approval {bundle.approval!r}"
+                             if bundle.approval else "for these steps"))
         if any(a.reserved for a in mine):
             return None, (f"the declared call of {tool} has been let through "
                           "and has not finished")
@@ -3210,7 +4167,7 @@ class Engine:
             "pattern_satisfied": ex.pattern_satisfied(),
             "ledger": [
                 {"seq": n, "tool": c.tool, "step": c.step_index + 1,
-                 "args": digest(self.visible_args(c.tool, c.args), 200),
+                 "args": digest(self.visible_args(c.tool, c.args, ex.session_id), 200),
                  "reason": c.reason,
                  "result": digest(self.visible_result(ex.session_id, c.tool, c.result))}
                 for n, c in enumerate(ex.successful_calls(), start=1)
@@ -3589,7 +4546,8 @@ class Engine:
                 "reason": r["reason"],
                 "args": self._display_payload(session_id, r["tool"], _dump(r["args"]), "args"),
                 "result": self._display_payload(session_id, r["tool"], _dump(r["result"]), "result"),
-                "error": r["error"],
+                "error": self.visible_error(session_id, r["tool"], r["error"],
+                                            r["args"]),
                 "duration_ms": r["duration_ms"],
             })
         return {"gate_session_id": session_id, "page": page, "page_size": page_size,
@@ -3597,54 +4555,103 @@ class Engine:
 
     # ----------------------------------------- redaction & the value vault
 
-    def redact_rules_for(self, tool: str) -> list[RedactRule]:
-        # Deliberately CURRENT policy, not session-pinned (§17 scoping): a
-        # tightened redaction must apply to every session immediately —
-        # pinning data-hygiene rules would keep leaking under an old policy.
+    def _hiding_policies(self, session_id: str | None) -> list[Policy]:
+        """The policies whose hiding rules apply to what a session is shown:
+        the CURRENT one, and the one the session is pinned to when that is
+        another. Both, so that hiding only ever grows for a session:
+
+          - a rule tightened now applies to every session at once (pinning
+            data-hygiene rules would keep leaking under an old policy);
+          - a rule loosened or removed now does not bring back into view
+            what a session recorded while its own policy hid it."""
+        session = self._sessions.get(session_id) if session_id else None
+        pinned = self.policy_for(session) if session is not None else self.policy
+        return [self.policy] if pinned is self.policy else [self.policy, pinned]
+
+    def redact_rules_for(self, tool: str,
+                         session_id: str | None = None) -> list[RedactRule]:
         rules: list[RedactRule] = []
-        for _, rule in self.policy.rules_for(tool):
-            rules.extend(rule.redact_result)
+        for pol in self._hiding_policies(session_id):
+            for _, rule in pol.rules_for(tool):
+                rules.extend(r for r in rule.redact_result if r not in rules)
         return rules
 
-    def redact_paths_for(self, tool: str) -> list[str]:
+    def redact_paths_for(self, tool: str,
+                         session_id: str | None = None) -> list[str]:
         """Dot-paths that are STRIPPED (not aliased) from this tool's results."""
-        return [r.path for r in self.redact_rules_for(tool) if r.alias is None]
+        return [r.path for r in self.redact_rules_for(tool, session_id)
+                if r.alias is None]
 
-    def alias_rules_for(self, tool: str) -> list[RedactRule]:
-        return [r for r in self.redact_rules_for(tool) if r.alias is not None]
+    def alias_rules_for(self, tool: str,
+                        session_id: str | None = None) -> list[RedactRule]:
+        return [r for r in self.redact_rules_for(tool, session_id)
+                if r.alias is not None]
 
-    @staticmethod
-    def _make_token(alias: str, real: Any) -> str:
-        digest = hashlib.sha1(json.dumps(real, sort_keys=True,
-                                         default=str).encode()).hexdigest()[:8]
-        return f"{alias}-{digest}"
+    def _make_token(self, session_id: str | None, alias: str, real: Any) -> str:
+        """The stand-in for a value: the alias and a keyed digest of the
+        value. The key is random and kept for the session, so the token is
+        the same for the same value within a session, differs between
+        sessions, and cannot be checked against a guess at the value."""
+        key = self._alias_keys.setdefault(session_id or "", secrets.token_bytes(32))
+        text = json.dumps(real, sort_keys=True, default=str).encode()
+        digest = hmac.new(key, text, hashlib.sha256).hexdigest()
+        token = f"{alias}-{digest[:16]}"
+        held = self._aliases.get(session_id or "", {})
+        if token in held and held[token] != real:
+            token = f"{alias}-{digest}"      # two values met in 64 bits
+        return token
+
+    def _note_token(self, session_id: str, rule: RedactRule, real: Any) -> str:
+        """The token for a value, recorded with what it stands for and where
+        its rule lets it be turned back."""
+        token = self._make_token(session_id, rule.alias, real)
+        self._aliases.setdefault(session_id, {}).setdefault(token, _own(real))
+        self._alias_redeem.setdefault(session_id, {}).setdefault(
+            token, set()).update(rule.redeems())
+        return token
 
     def _register_aliases(self, session_id: str, tool: str, result: Any) -> None:
         """Populate the session's token->real map from a tool's real result."""
-        rules = self.alias_rules_for(tool)
-        if not rules:
-            return
-        amap = self._aliases.setdefault(session_id, {})
-        for rule in rules:
+        for rule in self.alias_rules_for(tool, session_id):
             # The SAME walker that puts the token in the result, so every
             # token the model is shown can be turned back.
             for container, key in _locations(result, rule.path):
-                real = container[key]
-                amap[self._make_token(rule.alias, real)] = real
+                self._note_token(session_id, rule, container[key])
 
-    def detokenize(self, session_id: str, args: Any) -> Any:
-        """Replace any known alias token in outbound args with its real value
-        (deep). The real value goes upstream; the LLM only ever held the token."""
+    def _tokens_in(self, session_id: str, value: Any, path: str = "") -> list[tuple[str, str]]:
+        """Every stand-in token of the session found in a value, with the
+        dot-path it sits at."""
+        amap = self._aliases.get(session_id) or {}
+        if isinstance(value, dict):
+            return [hit for k, v in value.items() for hit in
+                    self._tokens_in(session_id, v, f"{path}.{k}" if path else str(k))]
+        if isinstance(value, list):
+            return [hit for n, v in enumerate(value) for hit in
+                    self._tokens_in(session_id, v, f"{path}.{n}" if path else str(n))]
+        if isinstance(value, str) and value in amap:
+            return [(path, value)]
+        return []
+
+    def detokenize(self, session_id: str, args: Any, tool: str | None = None) -> Any:
+        """The arguments to send upstream: a stand-in token is replaced by
+        the value it stands for, at the arguments its rule names for this
+        tool (`redeem_at`) and nowhere else. A token left anywhere else is
+        still in what is returned; `_tokens_in` finds it."""
         amap = self._aliases.get(session_id)
-        if not amap:
+        if not amap or tool is None:
             return args
-        if isinstance(args, dict):
-            return {k: self.detokenize(session_id, v) for k, v in args.items()}
-        if isinstance(args, list):
-            return [self.detokenize(session_id, v) for v in args]
-        if isinstance(args, str) and args in amap:
-            return amap[args]
-        return args
+        allowed = self._alias_redeem.get(session_id, {})
+        out = _own(args)
+        paths = {arg for pairs in allowed.values() for pattern, arg in pairs
+                 if fnmatchcase(tool, pattern)}
+        for arg in paths:
+            for container, key in _locations(out, arg):
+                token = container[key]
+                if isinstance(token, str) and token in amap and any(
+                        a == arg and fnmatchcase(tool, pattern)
+                        for pattern, a in allowed.get(token, ())):
+                    container[key] = _own(amap[token])
+        return out
 
     def hidden_params_for(self, tool: str,
                           policy: Policy | None = None) -> set[str]:
@@ -3669,22 +4676,25 @@ class Engine:
     def visible_result(self, session_id: str | None, tool: str, value: Any) -> Any:
         """A result as the LLM is allowed to see it: stripped paths removed,
         aliased paths replaced by stand-in tokens. The unredacted value stays
-        in session storage."""
-        strip = self.redact_paths_for(tool)
-        out = _own(value)
-        alias_rules = self.alias_rules_for(tool)
-        if alias_rules:
-            amap = (self._aliases.setdefault(session_id, {})
-                    if session_id else None)
+        in session storage.
 
+        The reply to a linkage or an http check is never shown: it is recorded
+        under a name of the engine's own, so no tool's hiding rules reach it,
+        and the model did not make the call. It is told the call was made and
+        how it went; the reply is the operator's."""
+        if _records_outside_call(tool):
+            return None if value is None else OUTSIDE_REPLY_WITHHELD
+        strip = self.redact_paths_for(tool, session_id)
+        out = _own(value)
+        alias_rules = self.alias_rules_for(tool, session_id)
+        if alias_rules:
             def token_for(real: Any, rule=None) -> str:
                 # Every token put in front of the model is registered here,
                 # from the very value it stands for, so it can always be
                 # turned back, whatever else was stripped first.
-                token = self._make_token(rule.alias, real)
-                if amap is not None:
-                    amap.setdefault(token, _own(real))
-                return token
+                if session_id:
+                    return self._note_token(session_id, rule, real)
+                return self._make_token(None, rule.alias, real)
 
             for rule in alias_rules:
                 _replace_path(out, rule.path,
@@ -3698,8 +4708,53 @@ class Engine:
                     del container[key]
         return out
 
-    def visible_args(self, tool: str, args: dict | None) -> dict:
-        hidden = self.hidden_params_for(tool)
+    def hidden_from(self, tool: str, session_id: str | None) -> set[str]:
+        """The arguments of a tool that a session is not shown: under the
+        current policy or its own (see _hiding_policies)."""
+        hidden: set[str] = set()
+        for pol in self._hiding_policies(session_id):
+            hidden |= self.hidden_params_for(tool, pol)
+        return hidden
+
+    def visible_error(self, session_id: str | None, tool: str,
+                      error: str | None, sent: Any = None) -> str | None:
+        """A failed call's error text as the model may see it.
+
+        The text is the upstream's own and has no shape the policy could
+        name a path in, and an upstream may well repeat in it what it was
+        sent. So:
+
+          - where a rule on the tool sets `hide_errors`, none of it is shown;
+          - otherwise the exact values this call hid from the model are cut
+            out of it. `sent` is the arguments the tool was run with: the
+            values of its hidden and injected arguments become "[hidden]",
+            and a value the session knows by a stand-in becomes the stand-in.
+
+        A value the upstream repeats in another form (cut short, encoded) is
+        not found; that is what `hide_errors` is for."""
+        if error is None:
+            return None
+        if _records_outside_call(tool):
+            return OUTSIDE_REPLY_WITHHELD
+        if any(rule.hide_errors for pol in self._hiding_policies(session_id)
+               for _, rule in pol.rules_for(tool)):
+            return ERROR_WITHHELD
+        swaps: dict[str, str] = {}
+        for token, real in (self._aliases.get(session_id or "") or {}).items():
+            for text in _texts_in(real):
+                swaps.setdefault(text, token)
+        if isinstance(sent, dict):
+            for name in self.hidden_from(tool, session_id):
+                for text in _texts_in(sent.get(name)):
+                    swaps[text] = HIDDEN_IN_ERROR
+        out = str(error)
+        for text in sorted(swaps, key=len, reverse=True):     # longest first
+            out = out.replace(text, swaps[text])
+        return out
+
+    def visible_args(self, tool: str, args: dict | None,
+                     session_id: str | None = None) -> dict:
+        hidden = self.hidden_from(tool, session_id)
         if not hidden:
             return dict(args or {})
         return {k: v for k, v in (args or {}).items() if k not in hidden}
@@ -3753,7 +4808,7 @@ class Engine:
             needle = args[spec.match_arg]
             candidates = [
                 c for c in candidates
-                if any(_values_equal(needle, v)
+                if any(_values_equal(needle, v, spec.soft_match)
                        for v in collect_path(c.result, spec.match_path or ""))
             ]
         found, value = _select(candidates, spec.path, spec.select)
@@ -3770,8 +4825,10 @@ class Engine:
         """A stored args/result JSON string, made safe for LLM display."""
         if raw is None:
             return None
-        protected = (self.redact_rules_for(tool) if kind == "result"
-                     else self.hidden_params_for(tool))
+        if kind == "result" and _records_outside_call(tool):
+            return OUTSIDE_REPLY_WITHHELD
+        protected = (self.redact_rules_for(tool, session_id) if kind == "result"
+                     else self.hidden_from(tool, session_id))
         if protected:
             try:
                 value = json.loads(raw)
@@ -3781,7 +4838,7 @@ class Engine:
             if kind == "result":
                 value = self.visible_result(session_id, tool, value)
             elif isinstance(value, dict):
-                value = self.visible_args(tool, value)
+                value = self.visible_args(tool, value, session_id)
             raw = json.dumps(value, default=str)
         if len(raw) > 1500:
             raw = raw[:1500] + "…[truncated for display]"
@@ -3847,17 +4904,149 @@ class Engine:
         if ex is not None:
             ex.calls[-1].seq = seq or 0
 
+    def arg_conditions_for(self, tool: str, policy: Policy | None = None
+                           ) -> list[tuple[str, str, ArgCondition]]:
+        """Every condition the rules put on the arguments the MODEL sends
+        to `tool`, as (rule key, argument, condition). A condition on an
+        argument the gate fills in itself is left out: the model never
+        sees that argument. Defaults to the current policy, which is what
+        a tool's advertised schema is built from."""
+        pol = policy or self.policy
+        injectable = set(self.inject_specs_for(tool, pol))
+        return [(rule_key, key, cond)
+                for rule_key, rule in pol.rules_for(tool)
+                for key, cond in rule.args.items()
+                if key.split(".")[0] not in injectable]
+
+    def _args_unmet(self, session_id: str | None, tool: str, args: dict,
+                    pol: Policy, injected: set[str] | None = None,
+                    only_injected: bool = False,
+                    step: tuple[dict, StepDef] | None = None) -> list[dict]:
+        """Every condition the rules on `tool` put on its arguments that
+        this call does not meet. A value is judged as the tool will receive
+        it: a stand-in token as the value it stands for, an injected
+        argument as what was injected. `injected` names the arguments the
+        gate has filled in; with `only_injected` just those are judged (the
+        rest were judged before the call's prerequisites), and without it
+        they are left for later, there being nothing in them yet.
+
+        `step` is the step the call is made in, as (its source, the step):
+        what it asks of this tool's arguments is judged beside the rules,
+        and both must hold."""
+        injectable = set(self.inject_specs_for(tool, pol))
+        judged = self.detokenize(session_id, args, tool) if session_id else args
+        asked = [({"kind": "rule", "rule": rule_key}, key, cond)
+                 for rule_key, rule in pol.rules_for(tool)
+                 for key, cond in rule.args.items()]
+        widened: set[str] = set()
+        if step is not None:
+            source, stepdef = step
+            mine = stepdef.arg_conditions(tool)
+            asked += [(source, key, cond) for key, cond in mine]
+            widened = {key for key, _ in mine}
+        unmet: list[dict] = []
+        for source, key, cond in asked:
+            top = key.split(".")[0]
+            if (top in injectable) != only_injected:
+                continue
+            why = arg_condition_unmet(
+                key, cond, judged, None if top in injectable else args)
+            if why is not None:
+                unmet.append({
+                    "source": source,
+                    "arg": key, "requires": cond.describe(key),
+                    "detail": why,
+                    **({"note": cond.note} if cond.note else {})})
+        # A value the step would have let through and a rule did not: say
+        # that the rule is what stopped it, and that the step's own wider
+        # limit does nothing.
+        by_step = {u["arg"] for u in unmet if u["source"]["kind"] == "step"}
+        for u in unmet:
+            if (u["source"]["kind"] == "rule" and u["arg"] in widened
+                    and u["arg"] not in by_step):
+                u["detail"] += (". The step this call is in allows it; the "
+                                "rule does not, and a step cannot widen a "
+                                "rule")
+        return unmet
+
+    def _refuse_args(self, ex: ExecutionState, tool: str, args: dict,
+                     reason: str | None, unmet: list[dict]) -> None:
+        first = unmet[0]
+        more = (f" (and {len(unmet) - 1} more; see `unmet`)"
+                if len(unmet) > 1 else "")
+        self._gate_refuse(
+            ex, tool, self.visible_args(tool, args, ex.session_id), reason,
+            "ARG_CONDITION_UNMET",
+            f"{tool}: {first['detail']} ({_arg_source_words(first['source'])})"
+            + (f". {first['note']}" if first.get("note") else "") + more,
+            hint="this is a limit the policy puts on the call's own "
+                 "arguments: no earlier call changes it. Send arguments "
+                 "that meet it, or do not make this call",
+            source=first["source"], unmet=unmet)
+
     def _clause_satisfied(self, ex: ExecutionState, clause: RequireClause,
                           args: dict) -> tuple[bool, str | None]:
         """Evaluate a require clause at its configured scope. execution scope
         looks only at this execution's calls; session scope looks across every
         execution of the session (so e.g. an approval granted in one execution
         gates a fix in another); the loop and superflow scopes sit between
-        (see _scope_executions)."""
-        execs = self._scope_executions(ex, clause.scope)
-        calls = [c for e in execs for c in e.calls]
-        return evaluate_clause(calls, clause, args,
-                               _SCOPE_WORDS.get(clause.scope, clause.scope))
+        (see _scope_executions). A group, and a `disqualifying_call`
+        clause, are decided from their clauses judged this way: see
+        `judge_clause`."""
+        def word(leaf: RequireClause) -> str:
+            return _SCOPE_WORDS.get(leaf.scope, leaf.scope)
+
+        def over_its_scope(leaf: RequireClause) -> tuple[bool, str | None]:
+            execs = self._scope_executions(ex, leaf.scope)
+            calls = [c for e in execs for c in e.calls]
+            calls, outdated = self._recent_enough(
+                self._sessions[ex.session_id], calls, leaf)
+            return evaluate_clause(calls, leaf, args, word(leaf), outdated)
+
+        return judge_clause(clause, over_its_scope, word)
+
+    def _recent_enough(self, session: SessionState,
+                       calls: list[RecordedCall], clause: RequireClause
+                       ) -> tuple[list[RecordedCall], int]:
+        """The calls a clause may still be met by, and how many of its
+        required call's results were left out as out of date.
+
+        Under `since: last_mutation` a result counts only if it was recorded
+        AFTER the most recent change that matters to it: a call of a mutating
+        tool that ended in one of the ways that tool's rule lists, ANYWHERE
+        in the session (the world is shared between executions, whatever the
+        clause's scope). Which changes matter to which readings is the
+        policy's `mutation_groups`. Order is by the recorded sequence
+        number, never by a clock."""
+        if clause.since != "last_mutation":
+            return calls, 0
+        pol = self.policy_for(session)
+        changes = []                    # (seq, tool) of every outdating call
+        for e in session.executions:
+            for call in e.calls:
+                if call.kind != "gated":
+                    continue
+                ended = ("unknown" if call.verdict == "unknown"
+                         else "succeeded" if call.ok
+                         else "failed" if call.verdict == "allowed" else None)
+                if ended in pol.outdating_outcomes(call.tool):
+                    changes.append((call.seq, call.tool))
+        last: dict[str, int] = {}       # reading tool -> seq of the last change
+
+        def last_change(tool: str) -> int:
+            if tool not in last:
+                last[tool] = max((seq for seq, changer in changes
+                                  if pol.outdates(changer, tool)), default=-1)
+            return last[tool]
+
+        kept, outdated = [], 0
+        for call in calls:
+            if call.seq > last_change(call.tool):
+                kept.append(call)
+            elif call.ok and any(fnmatchcase(call.tool, pat)
+                                 for pat in clause.required_calls):
+                outdated += 1
+        return kept, outdated
 
     def gate_check(self, tool: str, args: dict | None) -> GateContext:
         """The gateway's form: the session reference travels INSIDE the
@@ -4040,7 +5229,16 @@ class Engine:
                 source={"kind": "step", "pattern": ex.pattern.name,
                         "step": steps[floor].label(floor), "index": floor + 1})
         candidates = [j for j in candidates if j >= floor]
-        if not candidates:
+        # A tool an earlier step marked `stays_callable` may be called again
+        # once the pattern is past that step (not before it is reached): to
+        # take a reading again, where a requirement asks for a fresh one.
+        # Such a call is used only where the pattern would otherwise stop
+        # it: no step from here on takes the call, or the step that would is
+        # under an approval this call was not declared for.
+        kept_at = next((j for j in range(ex.current_step)
+                        if steps[j].keeps(tool)), None)
+        kept = False
+        if not candidates and kept_at is None:
             passed = [j for j in range(ex.current_step) if steps[j].matches(tool)]
             if passed:
                 self._gate_refuse(
@@ -4098,6 +5296,8 @@ class Engine:
                 continue
             chosen = j
             break
+        if chosen is None and kept_at is not None:
+            chosen, kept = kept_at, True
         if chosen is None:
             code, message, extra = blocker or (
                 "NOT_IN_PATTERN", f"{tool} cannot be called now", {})
@@ -4117,23 +5317,50 @@ class Engine:
                 "until it is",
                 hint="wait for the decision; what was declared is what the "
                      "approver is looking at")
-        block = ex.pattern.block_at(chosen)
-        if block is not None:
-            name, first, _last = block
-            bundle = next((b for b in held if b.first_step == first), None)
+        block = None if kept else ex.pattern.block_at(chosen)
+        if block is not None and kept_at is not None:
+            # The step that would take this call is under an approval. A
+            # tool that stays callable needs no declaring: unless it WAS
+            # declared for this block, it is let through as a kept call.
+            declared = next((b for b in held if not b.plain_step
+                             and b.first_step == block[1]), None)
+            if declared is None or not any(
+                    a.tool == tool and not a.consumed and not a.reserved
+                    for a in declared.actions):
+                chosen, kept, block = kept_at, True, None
+        # A step under no approval still holds a call back when a rule on
+        # the TOOL names one. This is decided here, on the tool actually
+        # being called, so it holds however the step listed its tools and
+        # whether the pattern was written by an author or by the model.
+        by_rule = block is None and bool(pol.approvals_on(tool))
+        if block is not None or by_rule:
+            label = f"step {chosen + 1} ({steps[chosen].label(chosen)})"
+            if block is not None:
+                name, first, _last = block
+                bundle = next((b for b in held if not b.plain_step
+                               and b.first_step == first), None)
+                under = (f"{label} is under the approval {name!r}"
+                         if name is not None else
+                         f"{label} is in a group of steps approved together")
+                what = "every call you mean to make there"
+            else:
+                bundle = next((b for b in held if b.plain_step
+                               and b.first_step == chosen), None)
+                wanted = sorted({w for w, _ in pol.approvals_on(tool)})
+                under = (f"{tool} needs the approval "
+                         + " and ".join(repr(w) for w in wanted))
+                what = (f"every call in {label} that needs approval, each "
+                        "with its arguments. A step is declared for once")
             if bundle is None:
                 self._gate_refuse(
                     ex, tool, args, reason, "NOT_IN_BUNDLE",
-                    f"step {chosen + 1} ({steps[chosen].label(chosen)}) is "
-                    f"under the approval {name!r}: its calls run only once "
-                    "declared and approved",
+                    f"{under}: its calls run only once declared and approved",
                     hint="declare_actions(execution_id, actions=[{tool, args}, …]) "
-                         "with every call you mean to make under this "
-                         "approval; then trigger them once it is approved")
+                         f"with {what}; then trigger them once approved")
             if bundle.status == "denied":
                 self._gate_refuse(
                     ex, tool, args, reason, "APPROVAL_DENIED",
-                    f"the approval {name!r} was denied"
+                    f"the approval {bundle.approval!r} was denied"
                     + (f": {bundle.decision_note}" if bundle.decision_note
                        else ""),
                     hint="recount this execution; the denied calls cannot "
@@ -4142,15 +5369,34 @@ class Engine:
             if action is None:
                 self._gate_refuse(
                     ex, tool, args, reason, "NOT_IN_BUNDLE", problem,
-                    hint="only the calls declared and approved may be made "
-                         "under this approval")
-            args = _own(action.args)          # FREEZE: the LLM's trigger args are ignored
+                    hint=("a step is declared for once, with every call in "
+                          "it that needs approval; to make more, recount "
+                          "this execution and start again"
+                          if by_rule else
+                          "only the calls declared and approved may be made "
+                          "under this approval"))
+            # FREEZE: the declared arguments are used and the model's are
+            # not. What the gate manages is taken out again here, so a
+            # declaration made before a rule hid an argument cannot put
+            # that argument back.
+            args = {k: v for k, v in _own(action.args).items()
+                    if k not in self.hidden_params_for(tool, pol)}
             bundle_ref = (bundle, action)
 
-        # ---- prerequisites over remembered results -------------------------- #
+        # ---- what the call's own arguments must be -------------------------- #
+        # Before the prerequisites: a call whose arguments the policy does
+        # not allow is not made allowed by any earlier call, so the model
+        # is told that first. An argument the gate fills in itself is
+        # judged once it has been filled in, below.
         step = steps[chosen]
         step_source = {"kind": "step", "pattern": ex.pattern.name,
                        "step": step.label(chosen), "index": chosen + 1}
+        unmet_args = self._args_unmet(ex.session_id, tool, args, pol,
+                                      step=(step_source, step))
+        if unmet_args:
+            self._refuse_args(ex, tool, args, reason, unmet_args)
+
+        # ---- prerequisites over remembered results -------------------------- #
         rule_clauses: list[tuple[str, dict, RequireClause]] = [
             ("step", step_source, c) for c in step.requires
         ]
@@ -4174,8 +5420,11 @@ class Engine:
                                  f"({origin} prerequisite): {detail}")
             unmet.append({"source": source,
                           "requires": clause.describe(),
-                          "tools": list(clause.tools),
+                          "tools": list(clause.calls),
                           "scope": clause.scope,
+                          "kind": ("disqualifying" if clause.disqualifying
+                                   else clause.group[0] if clause.group
+                                   else "required"),
                           "detail": detail})
         if unmet:
             more = (f" (and {len(unmet) - 1} more unmet requirement(s); "
@@ -4183,7 +5432,14 @@ class Engine:
             self._gate_refuse(
                 ex, tool, args, reason, "PREREQ_UNMET",
                 first_message + more,
-                hint=("a check of an earlier result has not passed; this "
+                hint=("an earlier result disqualifies this call; the "
+                      "message says whether that can still change. Do not "
+                      "retry it as it stands"
+                      if unmet[0]["kind"] == "disqualifying" else
+                      "one of the alternatives listed has to hold; make the "
+                      "calls one of them needs"
+                      if unmet[0]["kind"] == "any_of" else
+                      "a check of an earlier result has not passed; this "
                       "tool stays refused until every such check passes"
                       if all(t.startswith("validate:")
                              for t in unmet[0]["tools"]) else
@@ -4203,7 +5459,7 @@ class Engine:
                 injected.append(arg_name)
             elif spec.required:
                 self._gate_refuse(
-                    ex, tool, self.visible_args(tool, args), reason,
+                    ex, tool, self.visible_args(tool, args, ex.session_id), reason,
                     "INJECTION_UNRESOLVED",
                     f"{tool} needs {arg_name!r}, which stratigate resolves "
                     f"server-side from stored results of {spec.tools} — {detail}",
@@ -4211,6 +5467,13 @@ class Engine:
                          "value is stored and injected automatically (you never "
                          "see or supply it yourself)",
                 )
+
+        if injected:
+            unmet_args = self._args_unmet(ex.session_id, tool, args, pol,
+                                          only_injected=True,
+                                          step=(step_source, step))
+            if unmet_args:
+                self._refuse_args(ex, tool, args, reason, unmet_args)
 
         # ---- repeat guard (skipped for `repeatable` poll-style reads whose result changes
         # over time — e.g. an approval check; echoing the stale prior result
@@ -4226,7 +5489,7 @@ class Engine:
             if repeats >= guard.max_repeat_identical:
                 prior = ex.prior_result(fingerprint)
                 self._gate_refuse(
-                    ex, tool, self.visible_args(tool, args), reason, "REPEAT_CALL",
+                    ex, tool, self.visible_args(tool, args, ex.session_id), reason, "REPEAT_CALL",
                     f"you already made this exact call ({tool} with identical "
                     f"arguments) {repeats}x this execution",
                     prior_result=(digest(self.visible_result(ex.session_id, tool, prior))
@@ -4239,7 +5502,24 @@ class Engine:
         # Outbound args with alias tokens swapped for their real values (the
         # LLM held tokens; upstream gets the real thing). forward_args keeps the
         # tokens — that is what we record/show, so the ledger never leaks reals.
-        upstream = self.detokenize(ex.session_id, args)
+        upstream = self.detokenize(ex.session_id, args, tool)
+        stray = self._tokens_in(ex.session_id, upstream)
+        if stray:
+            # A stand-in is turned back only where the rule that made it
+            # says. Anywhere else it would hand the hidden value to a tool
+            # that can store it or show it, so the call is not made.
+            path, token = stray[0]
+            where = sorted(f"{t}.{a}" for t, a in self._alias_redeem.get(
+                ex.session_id, {}).get(token, ()))
+            self._gate_refuse(
+                ex, tool, args, reason, "ALIAS_NOT_REDEEMABLE",
+                f"{token!r} stands for a value hidden from you, and {tool} "
+                f"may not be given that value at `{path}`",
+                hint=("it may be passed only as: " + ", ".join(where)
+                      if where else
+                      "the policy lets it be passed to no tool: it is a "
+                      "label for the value, not a way to use it"),
+                redeem_at=where)
 
         transitions = ([self._exit_loop(ex, str(reason), f"parent called {tool}")]
                        if exiting_loop else [])
@@ -4458,11 +5738,20 @@ class Engine:
             self._register_aliases(ex.session_id, ctx.tool, serialized)
             ex.fingerprints[ctx.fingerprint] = \
                 ex.fingerprints.get(ctx.fingerprint, 0) + 1
-            if any(rule.mutating
-                   for _, rule in self._policy_for_ex(ex).rules_for(ctx.tool)):
-                # The world changed: prior observations may legitimately be
-                # re-made. Reset repeat counters (keeping this call's own).
-                ex.fingerprints = {ctx.fingerprint: ex.fingerprints[ctx.fingerprint]}
+        pol = self._policy_for_ex(ex)
+        if outcome in pol.outdating_outcomes(ctx.tool):
+            # The world changed, or nobody can say it did not: the SAME
+            # endings that put earlier readings out of date (`since:
+            # last_mutation`) let the model take those readings again.
+            # Otherwise it would be told to look again and then refused for
+            # repeating itself. Cleared: the repeat counters of every tool
+            # this change outdates (with no `mutation_groups`, all of them),
+            # keeping this call's own.
+            again = {call.fingerprint for call in ex.calls
+                     if pol.outdates(ctx.tool, call.tool)}
+            ex.fingerprints = {
+                mark: count for mark, count in ex.fingerprints.items()
+                if mark == ctx.fingerprint or mark not in again}
         # The position only ever moves FORWARD: a call admitted in an earlier
         # step that finishes late must not drag the pattern back.
         if ok and ctx.step_index > ex.current_step:
@@ -4595,6 +5884,15 @@ class Engine:
                 entry["requires"] = [c.describe() for c in steps[j].requires]
             if steps[j].approval is not None:
                 entry["approval"] = steps[j].approval
+            elif steps[j].together is not None:
+                entry["approve_together"] = steps[j].together
+            else:
+                pol = self._policy_for_ex(ex)
+                protected = [t for t in steps[j].tools
+                             if not any(ch in t for ch in "*?[")
+                             and pol.approvals_on(t)]
+                if protected:
+                    entry["needs_declaring"] = protected
             out.append(entry)
         return out
 
@@ -4661,7 +5959,7 @@ class Engine:
         if session.superflow:
             # One line per cycle survives however long the run: the rollup
             # stage's summary, so a fresh context re-orients from cycles
-            # rather than from a truncated tail of iterations (dev-note 0006).
+            # rather than from a truncated tail of iterations.
             flow = pol.superflow(session.superflow)
             if flow is not None:
                 recap["cycles"] = [

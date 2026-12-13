@@ -38,10 +38,9 @@ patterns:
       - tools: [ops__inspect]
       - tools: [ops__apply]
         requires:
-          - tool: ops__inspect
-            return:
-              path: health
-              equals: degraded
+          - required_call: ops__inspect
+            result_checks:
+              - {required_call_result_path: health, equals: degraded}
 """
 
 D = B + """

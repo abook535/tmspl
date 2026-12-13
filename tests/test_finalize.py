@@ -24,6 +24,7 @@ from memory_under_test import Recorder
 
 FIN_POLICY = """
 classification: {default: gated}
+adhoc_plans: {enabled: true}
 bootstrap:
   steps: [{name: scope, tools: [t__set_scope]}]
 finalize:
@@ -35,7 +36,7 @@ patterns:
   - {name: work, steps: [{tools: [t__work]}]}
 rules:
   t__handoff:
-    requires: [{tool: t__work, scope: session}]
+    requires: [{required_call: t__work, scope: session}]
     inject_args:
       scope_id: {tools: [t__set_scope], path: scope_id, scope: session}
 superflows:

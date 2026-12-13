@@ -18,7 +18,7 @@ from tmspl.results import HostError
 
 POLICY = """
 classification: {default: gated}
-outbound: {allowlist: ["https://checks.test/*"]}
+outbound: {allowlist: ["https://checks.test"]}
 loop_guard: {max_repeat_identical: 5}
 http_checks:
   migration-ok:
@@ -105,6 +105,32 @@ async def test_what_it_gates_is_refused_until_the_verdict_passes():
     assert rows[1]["result"] == {"verdict": "pass", "n": 1}
 
 
+async def test_the_model_is_never_shown_a_checkers_reply():
+    """The reply is recorded under "validate:<tool>", a name no hiding rule
+    is written for. The model sees that the check ran and how it went."""
+    gate, memory, sid, ctx = _started()
+    [due] = (await _migrate(gate, ctx)).due
+    gate.report_check(due.id, succeeded(
+        {"verdict": "pass", "private": "CHECK-REPLY-SECRET"}))
+    [second] = (await _migrate(gate, ctx, name="b")).due
+    gate.report_check(second.id, failed("HTTP 500: CHECK-ERROR-SECRET"))
+
+    ledger = gate.ledger(sid).data
+    rows = [e for e in ledger["entries"] if e["tool"] == "validate:db__migrate"]
+    assert [r["ok"] for r in rows] == [False, True, False, False]
+    assert rows[1]["result"].startswith("[not shown")
+    assert rows[3]["error"].startswith("[not shown")
+    recap = gate.recount(ctx.execution_id, "what happened", "continue", "r").data
+    assert "validate:db__migrate" in json.dumps(recap)
+    for shown in (ledger, recap):
+        text = json.dumps(shown, default=str)
+        assert "CHECK-REPLY-SECRET" not in text
+        assert "CHECK-ERROR-SECRET" not in text
+    # the operator's record keeps both
+    kept = json.dumps(memory.calls(session_id=sid, tool="validate:db__migrate"))
+    assert "CHECK-REPLY-SECRET" in kept and "CHECK-ERROR-SECRET" in kept
+
+
 @pytest.mark.parametrize("outcome,detail", [
     (succeeded({"verdict": "fail"}), "not 'pass'"),
     (succeeded({"other": 1}), "nothing at 'verdict'"),
@@ -143,7 +169,7 @@ async def test_verdicts_count_toward_no_step_or_budget():
 async def test_a_tool_call_cannot_stand_in_for_a_verdict():
     text = POLICY + """
   db__look:
-    requires: [{tools: ["*"], return: {path: verdict, equals: pass}}]
+    requires: [{required_call: '*', result_checks: [{required_call_result_path: verdict, equals: pass}]}]
 """
     gate, _, _, ctx = _started(text)
     [due] = (await _migrate(gate, ctx)).due
@@ -188,7 +214,7 @@ async def test_deliver_makes_the_request_and_reports_it_as_a_check():
 
 
 async def test_an_address_outside_the_allowlist_is_never_handed_over_as_makeable():
-    text = POLICY.replace("https://checks.test/*", "https://elsewhere.test/*")
+    text = POLICY.replace('allowlist: ["https://checks.test"]', 'allowlist: ["https://elsewhere.test"]')
     assert [f.code for f in lint_policy(_policy(text))
             if f.severity == "error"] == ["CHECK_NOT_ALLOWLISTED"]
     gate, memory, sid, ctx = _started(text)
@@ -207,8 +233,9 @@ def test_a_host_that_makes_no_outside_calls_refuses_the_policy():
 
 def test_the_gated_tool_carries_the_requirement_in_the_policy():
     [clause] = _policy().rules["db__commit"].requires
-    assert clause.tools == ["validate:db__migrate"]
-    assert (clause.path, clause.equals, clause.scope) == ("verdict", "pass",
+    assert clause.required_calls == ["validate:db__migrate"]
+    [line] = clause.result_checks
+    assert (line.required_call_result_path, line.equals, clause.scope) == ("verdict", "pass",
                                                          "execution")
 
 
@@ -274,3 +301,16 @@ def test_a_loop_step_may_not_name_a_check():
             "{name: read, tools: [db__look], http_check: migration-ok}",
             "{name: read, loop: {patterns: [work]}, http_check: migration-ok}"))
 
+
+
+def test_judge_reply_is_the_published_way_to_try_an_expect():
+    """A host lets an operator try a checker before it goes in a policy."""
+    from tmspl.gate import judge_reply
+    from tmspl.model import Expect
+
+    assert judge_reply({"verdict": "ok"}, Expect(path="verdict", equals="ok")) \
+        == (True, None)
+    met, why = judge_reply({"verdict": "no"}, Expect(path="verdict", equals="ok"))
+    assert met is False and why
+    met, why = judge_reply({}, Expect(path="verdict"))
+    assert met is False and "verdict" in why

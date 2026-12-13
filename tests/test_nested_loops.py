@@ -1,4 +1,4 @@
-"""Nested loops (dev-note 0006): a pattern step declaring `loop:` runs CHILD
+"""Nested loops: a pattern step declaring `loop:` runs CHILD
 PLAN -> ACT -> RECOUNT iterations instead of tools.
 
 Covers entering, iterating and leaving a loop; what counts toward the step's
@@ -20,6 +20,7 @@ from memory_under_test import Recorder
 
 LOOP_POLICY = """
 classification: {default: gated}
+adhoc_plans: {enabled: true}
 max_loop_depth: 2
 patterns:
   - name: investigate
@@ -31,7 +32,7 @@ patterns:
         max_calls: 3
       - name: wrap
         tools: [t__report]
-        requires: [{tool: t__verify, scope: subtree}]
+        requires: [{required_call: t__verify, scope: subtree}]
   - name: chase-lead
     steps:
       - {name: fetch, tools: [t__fetch]}
@@ -40,7 +41,7 @@ patterns:
     steps:
       - name: fetch
         tools: [t__fetch]
-        requires: [{tool: t__orient, scope: ancestors}]
+        requires: [{required_call: t__orient, scope: ancestors}]
   - name: scoped-parent
     steps:
       - {name: orient, tools: [t__orient]}

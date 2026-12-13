@@ -1,4 +1,4 @@
-"""Behavioural fingerprint of a policy (dev-notes/0001, D2 open item 5).
+"""Behavioural fingerprint of a policy.
 
 Drive a policy through a REAL engine and record what it decides. Probes are
 DERIVED from the policy rather than hand-written, so every pattern gets the
@@ -50,7 +50,7 @@ def concrete_tools(pol: Policy) -> list[str]:
             add(name)
     for key in pol.rules:
         add(key)
-    # Loop steps and superflow stages (dev-note 0006) name PATTERNS, and every
+    # Loop steps and superflow stages name PATTERNS, and every
     # pattern they can reach is in this list — so their tools are collected
     # here; a loop step itself has none.
     for pattern in pol.patterns:
@@ -65,7 +65,7 @@ def concrete_tools(pol: Policy) -> list[str]:
                 for name in stage.min_from.tools:
                     add(name)
             for clause in stage.complete_when:
-                for name in clause.tools:
+                for name in clause.required_calls:
                     add(name)
     return sorted(seen)
 

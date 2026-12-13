@@ -1,4 +1,4 @@
-"""The refusal catalogue — every way stratigate says no (ROADMAP D3).
+"""The refusal catalogue — every way stratigate says no.
 
 Refusals ARE the DSL's user interface. The caller is usually an LLM that
 cannot read the policy file, so a refusal is the only channel through which
@@ -121,13 +121,19 @@ REFUSALS: dict[str, Refusal] = {
         "The step has used all the calls its max_calls allows.",
         "Move on to a later step, or recount if the pattern has run its "
         "course."),
+    "ARG_CONDITION_UNMET": Refusal(
+        "An argument of the call is not what a rule's `args` allows: a "
+        "value outside a limit or a list of allowed values, or an argument "
+        "the rule requires that was not sent.",
+        "Send arguments the policy allows. Nothing an earlier call does "
+        "changes this limit."),
     "PREREQ_UNMET": Refusal(
         "A requires clause is not satisfied by what this execution has "
         "actually observed.",
         "Make the prerequisite call first and let it succeed — the "
         "refusal names the evidence that is missing."),
 
-    # -- nested loops (dev-note 0006) --------------------------------------- #
+    # -- nested loops --------------------------------------------------------- #
     "PARENT_IN_LOOP": Refusal(
         "The execution is waiting on its nested loop, and an iteration of "
         "that loop is still open.",
@@ -145,7 +151,7 @@ REFUSALS: dict[str, Refusal] = {
         "Finish the current loop level instead of nesting further; the "
         "depth limit is an operator decision."),
 
-    # -- superflows (dev-note 0006) ----------------------------------------- #
+    # -- superflows ----------------------------------------------------------- #
     "POLICY_NOT_READ": Refusal(
         "open_session was called without the policy_version get_policy "
         "returns; a session may only open on rules the caller has read.",
@@ -275,18 +281,30 @@ REFUSALS: dict[str, Refusal] = {
 
     # -- action bundles ----------------------------------------------------- #
     "NO_APPROVAL_BLOCK": Refusal(
-        "declare_actions was used, but the pattern has no step ahead that "
-        "is under an approval and not yet declared for.",
+        "declare_actions was used, but nothing ahead in the pattern needs "
+        "these calls declared: no step under an approval that is not yet "
+        "declared for, and no step where one of these tools needs approval.",
         "Call the tools of the current step directly."),
     "TOOL_NOT_BUNDLEABLE": Refusal(
         "The tool is not one of the steps the approval covers, so it "
         "cannot be declared under it.",
         "Remove it from the declaration and call it normally."),
     "NOT_IN_BUNDLE": Refusal(
-        "The step is under an approval, and this call was not declared "
-        "(or its declared calls are used up).",
+        "The step is under an approval, or the tool needs one by a rule, "
+        "and this call was not declared (or its declared calls are used "
+        "up).",
         "Declare the exact calls with declare_actions, wait for the "
         "approval, then trigger them."),
+    "ALIAS_NOT_REDEEMABLE": Refusal(
+        "An argument holds a stand-in for a hidden value, at a tool or "
+        "argument where the policy does not let it be turned back.",
+        "Pass the stand-in only where the refusal says it may go."),
+    "ALREADY_DECLARED": Refusal(
+        "The step has already had its declaration. A step that is under "
+        "no approval is declared for once, with every call in it that "
+        "needs approval.",
+        "Recount the execution and start again to make further calls "
+        "that need approval."),
     "BUNDLE_UNAPPROVED": Refusal(
         "An approval asked for in this execution has not been decided yet.",
         "Wait for the decision; no call is let through until then."),

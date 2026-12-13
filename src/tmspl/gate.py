@@ -30,13 +30,14 @@ The engine underneath (`gate.engine`) is not part of the published surface.
 
 from __future__ import annotations
 
+import copy
 import functools
 import inspect
 import logging
 from dataclasses import dataclass
 from typing import Any, Callable, Iterable
 
-from . import callpath
+from . import argschema, callpath
 from .callpath import (Begun, CallContext, CallResult, Effects, Invoke,
                        Outcome, failed, not_run, succeeded, unknown)
 from .engine import Engine
@@ -46,9 +47,18 @@ from .refusals import recovery_for
 from .results import HostError, Refuse, Refused, Reply, breakage
 
 __all__ = ["Gate", "GateFactory", "Adapters", "Operator", "ToolView", "UNCHECKED", "Reply", "Begun",
+           "judge_reply",
            "DueCall", "Delivered", "deliver",
            "CallContext",
            "CallResult", "Outcome", "succeeded", "failed", "not_run", "unknown"]
+
+
+def judge_reply(reply: Any, expect: Any) -> tuple[bool, str | None]:
+    """Whether a reply meets an `expect` (tmspl.model.Expect), judged exactly
+    as an http_check's reply is: (met, why not). For a host that lets an
+    operator try a checker out before putting it in a policy. Nothing is
+    recorded."""
+    return Engine._expect_met(reply, expect)
 
 
 class _Unchecked:
@@ -167,6 +177,9 @@ class ToolView:
     visible: bool                  # False = leave it out of what the model sees
     hidden_params: frozenset[str]  # parameters to remove from its schema
     needs_session: bool            # True = the call must carry a session context
+    # What the policy's rules ask of the arguments the model sends, as
+    # (rule key, argument, condition); see `Gate.shown_schema`.
+    arg_conditions: tuple = ()
 
 
 class Operator:
@@ -447,6 +460,14 @@ class Gate:
 
     # ---- reading back ---------------------------------------------------------
 
+    def session_of(self, execution_id: str) -> str | None:
+        """The id of the session an execution belongs to, or None when
+        there is no such execution. For a host that keeps something of its
+        own per session (who opened it, say) and is handed an execution id."""
+        ex = self.engine._executions.get(execution_id) \
+            if isinstance(execution_id, str) else None
+        return ex.session_id if ex is not None else None
+
     @_replies
     def session(self, session_id: str) -> dict:
         return self.engine.get_session(session_id)
@@ -498,13 +519,28 @@ class Gate:
         self.engine.report_linkage(link_id, outcome.kind, outcome.result,
                                    outcome.error)
 
-    def report_approval(self, bundle_id: str, approved: bool, by: str = "",
-                        note: str = "") -> dict:
-        """Give back the decision on an approval request (a `.due` entry of
-        kind "approval", from declare_bundle): approved or not, who decided,
-        and a note. A request that lapsed is reported as not approved.
-        Returns {"bundle_id", "approval", "verdict": "approved" | "denied"}."""
-        return self.engine.report_approval(bundle_id, approved, by, note)
+    def report_approval(self, request_id: str, approved: bool, by: str = "",
+                        note: str = "", who: str = "human") -> dict:
+        """Give back a decision on one approval request (a `.due` entry of
+        kind "approval", from declare_bundle; its `id` is the request id).
+        One declaration can need several approvals, each its own request.
+        A declaration that needs only one may be decided by its bundle id.
+
+        `who` is the kind of decider: "human" (a person) or "reviewer"
+        (anything else the host lets review, such as another model). The
+        policy's `approval_mode` says what a reviewer's word is worth:
+        under "hitl" it is not taken; under "hotl" its approval stands and
+        its refusal passes the request to a person. A person's decision is
+        final under both. A request that lapsed is reported as not
+        approved, by a person.
+
+        Returns {"request_id", "bundle_id", "approval", "verdict"}, where
+        the verdict is "approved", "denied", "needs_person" (a reviewer
+        refused; it still waits) or "refused" (a reviewer's decision was not
+        taken; see "message"). A decided request also carries "bundle", the
+        state of the whole declaration, and "withdrawn", the ids of the
+        declaration's other requests a denial made moot."""
+        return self.engine.report_approval(request_id, approved, by, note, who)
 
     def report_check(self, check_id: str, outcome: Outcome) -> dict:
         """Give back the reply to an http check (a finished call's `.due`):
@@ -549,7 +585,35 @@ class Gate:
             name=name, classification=cls, visible=not hide,
             hidden_params=frozenset(self.engine.hidden_params_for(name))
             if cls == "gated" else frozenset(),
-            needs_session=cls == "gated")
+            needs_session=cls == "gated",
+            arg_conditions=tuple(self.engine.arg_conditions_for(name))
+            if cls == "gated" else ())
+
+    def shown_schema(self, name: str, schema: dict | None) -> dict:
+        """A tool's input schema as the model should be shown it: hidden
+        parameters removed, and the conditions the policy puts on its
+        arguments written in (an allowed list as `enum`, a bound as
+        `maximum`, a required argument under `required`, the rest as a
+        sentence in the description). The schema given is not changed.
+
+        This is advice to the model. The call is checked when it is made."""
+        view = self.describe_tool(name)
+        out = copy.deepcopy(schema or {})
+        if view.hidden_params and isinstance(out.get("properties"), dict):
+            out["properties"] = {k: v for k, v in out["properties"].items()
+                                 if k not in view.hidden_params}
+            if isinstance(out.get("required"), list):
+                out["required"] = [r for r in out["required"]
+                                   if r not in view.hidden_params]
+        return argschema.constrain_schema(
+            out, [(key, cond) for _, key, cond in view.arg_conditions])
+
+    def schema_findings(self, name: str, schema: dict | None) -> list:
+        """Lint warnings that need the tool's own schema: a condition on an
+        argument the tool does not have, and one that is skipped when the
+        argument is left out. See `argschema.schema_findings`."""
+        view = self.describe_tool(name)
+        return argschema.schema_findings(name, schema, list(view.arg_conditions))
 
     def describe_tools(self, names: Iterable[str] | None = None) -> list[ToolView]:
         """One ToolView per tool: the names given, or every registered tool.

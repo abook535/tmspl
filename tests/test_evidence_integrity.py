@@ -28,7 +28,7 @@ patterns:
       - name: act
         tools: [t__act]
         max_calls: 9
-        requires: [{tools: [t__look], return: {path: info.id}, arg_to_match_return: id}]
+        requires: [{required_call: t__look, arg_binding: [{required_call_result_path: info.id, gated_call_arg: id}]}]
 rules:
   t__list: {redact_result: [{path: items.id, alias: item}]}
 loop_guard: {max_calls_per_execution: 30, max_repeat_identical: 1}
